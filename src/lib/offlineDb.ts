@@ -134,23 +134,32 @@ export async function saveFarmProfileCache(
 }
 
 export async function getFarmProfileCache(
-  farmId: string
+  farmId: string,
+  ownerUserId?: string
 ): Promise<FarmProfileRecord | null> {
   try {
     const db = await openDb();
-    return await new Promise<FarmProfileRecord | null>((resolve, reject) => {
+    const record = await new Promise<FarmProfileRecord | null>((resolve, reject) => {
       const tx = db.transaction(STORE_FARMS, 'readonly');
       const req = tx.objectStore(STORE_FARMS).get(farmId);
       req.onsuccess = () => resolve((req.result as FarmProfileRecord) ?? null);
       req.onerror = () => reject(req.error);
     });
+    if (!record) return null;
+    if (ownerUserId && record.ownerUserId !== ownerUserId) return null;
+    return record;
   } catch {
     const raw = localStorage.getItem(`cosmic_crisp_farm_${farmId}`);
-    return raw ? (JSON.parse(raw) as FarmProfileRecord) : null;
+    const parsed = raw ? (JSON.parse(raw) as FarmProfileRecord) : null;
+    if (!parsed) return null;
+    if (ownerUserId && parsed.ownerUserId !== ownerUserId) return null;
+    return parsed;
   }
 }
 
-export async function listFarmProfileCaches(): Promise<FarmProfileRecord[]> {
+export async function listFarmProfileCaches(
+  ownerUserId?: string
+): Promise<FarmProfileRecord[]> {
   try {
     const db = await openDb();
     const list = await new Promise<FarmProfileRecord[]>((resolve, reject) => {
@@ -159,7 +168,10 @@ export async function listFarmProfileCaches(): Promise<FarmProfileRecord[]> {
       req.onsuccess = () => resolve((req.result as FarmProfileRecord[]) ?? []);
       req.onerror = () => reject(req.error);
     });
-    return list.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const scoped = ownerUserId
+      ? list.filter((f) => f.ownerUserId === ownerUserId)
+      : list;
+    return scoped.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
   } catch {
     return [];
   }

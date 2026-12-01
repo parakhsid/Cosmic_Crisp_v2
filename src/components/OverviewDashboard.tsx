@@ -32,6 +32,7 @@ import {
   t,
   type TranslationKey,
 } from '../i18n/translations';
+import {getAuthHeaders} from '../lib/apiClient';
 import {
   acresToHa,
   formatAlertMetricValue,
@@ -226,7 +227,9 @@ export function OverviewDashboard({
 
       setSearching(true);
       try {
-        const res = await fetch(`/api/geocode?q=${encodeURIComponent(q)}`);
+        const res = await fetch(`/api/geocode?q=${encodeURIComponent(q)}`, {
+          headers: getAuthHeaders(),
+        });
         if (res.ok) {
           const data = (await res.json()) as {results: LocationOption[]};
           setSearchResults(data.results ?? localHits);

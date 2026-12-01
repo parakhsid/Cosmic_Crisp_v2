@@ -2,16 +2,20 @@ import {
   BookmarkCheck,
   BookmarkPlus,
   Globe,
+  LogOut,
   MapPin,
   Plus,
   Search,
+  Users,
   WifiOff,
   X,
 } from 'lucide-react';
 import {useEffect, useState} from 'react';
 import {GLOBAL_FARM_HUBS} from '../data/cropsAndLocations';
 import {t} from '../i18n/translations';
+import {getAuthHeaders} from '../lib/apiClient';
 import type {
+  AuthUser,
   FarmInsightBundle,
   FarmProfileSummary,
   LanguageCode,
@@ -39,6 +43,9 @@ interface WorkspaceToolbarProps {
   onCreateFarm: (name: string, location: LocationOption) => Promise<void>;
   syncState: 'synced' | 'syncing' | 'pending';
   pendingSyncCount: number;
+  currentUser: AuthUser;
+  onOpenManageUsers: () => void;
+  onSignOut: () => void;
 }
 
 const LANGS: LanguageCode[] = ['en', 'es', 'hi', 'fr', 'pt'];
@@ -63,6 +70,9 @@ export function WorkspaceToolbar({
   onCreateFarm,
   syncState: _syncState,
   pendingSyncCount: _pendingSyncCount,
+  currentUser,
+  onOpenManageUsers,
+  onSignOut,
 }: WorkspaceToolbarProps) {
   const [creatingFarm, setCreatingFarm] = useState(false);
   const [newFarmName, setNewFarmName] = useState('');
@@ -96,7 +106,9 @@ export function WorkspaceToolbar({
         return;
       }
       try {
-        const res = await fetch(`/api/geocode?q=${encodeURIComponent(q)}`);
+        const res = await fetch(`/api/geocode?q=${encodeURIComponent(q)}`, {
+          headers: getAuthHeaders(),
+        });
         if (res.ok) {
           const data = (await res.json()) as {results: LocationOption[]};
           setNewFarmLocResults(data.results?.length ? data.results : localHits);
@@ -311,6 +323,40 @@ export function WorkspaceToolbar({
                 </button>
               );
             })}
+          </div>
+
+          {/* Account Controls: Unboxed User Identity + Admin-Only Manage Users + Sign Out */}
+          <div className="flex items-center gap-2 border-l border-[#E2E8F0] pl-3">
+            <span className="hidden lg:inline text-xs text-[#475569] whitespace-nowrap">
+              <strong className="font-semibold text-[#0F172A]">
+                {currentUser.displayName}
+              </strong>
+              <span aria-hidden="true"> · </span>
+              <span className="capitalize">
+                {currentUser.role === 'admin' ? 'Admin' : 'Farmer'}
+              </span>
+            </span>
+
+            {currentUser.role === 'admin' && (
+              <button
+                type="button"
+                disabled={isOfflineActive}
+                onClick={onOpenManageUsers}
+                className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#CBD5E1] bg-white px-2.5 py-1 text-xs font-semibold text-[#0F172A] hover:bg-[#F8FAFC] disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Users className="h-3.5 w-3.5 text-[#15803D]" aria-hidden="true" />
+                <span>Manage Users</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={onSignOut}
+              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1 text-xs font-medium text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A] whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Sign Out</span>
+            </button>
           </div>
         </div>
       </div>

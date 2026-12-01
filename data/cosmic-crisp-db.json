@@ -82,7 +82,8 @@
           "notes": "No-till drilled into corn residue; clean nodulation."
         }
       ],
-      "alertHistory": []
+      "alertHistory": [],
+      "ownerUserId": "usr-4ea0acf9398c"
     },
     "block-a-punjab": {
       "id": "block-a-punjab",
@@ -142,7 +143,8 @@
           "notes": "Kharif paddy harvested cleanly; ready for rabi wheat seeding."
         }
       ],
-      "alertHistory": []
+      "alertHistory": [],
+      "ownerUserId": "usr-4ea0acf9398c"
     },
     "south-68-yakima-bqk6": {
       "id": "south-68-yakima-bqk6",
@@ -199,7 +201,8 @@
         "heavyRainMm": 35
       },
       "harvestLogs": [],
-      "alertHistory": []
+      "alertHistory": [],
+      "ownerUserId": "usr-4ea0acf9398c"
     },
     "fresno-ca-1rqq": {
       "id": "fresno-ca-1rqq",
@@ -255,7 +258,21 @@
         "heavyRainMm": 35
       },
       "harvestLogs": [],
-      "alertHistory": []
+      "alertHistory": [],
+      "ownerUserId": "usr-4ea0acf9398c"
+    }
+  },
+  "users": {
+    "usr-4ea0acf9398c": {
+      "id": "usr-4ea0acf9398c",
+      "username": "admin",
+      "displayName": "Administrator",
+      "role": "admin",
+      "passwordSalt": "7e6f8e8107abe1dec1a92369cb43ae38",
+      "passwordHash": "ebb19273bd6748db923b5ebfaa65329e36c63b50230748d350f74fd85b07e2904d27751a8d865afba6459b70908a9c81c7c0f6e23316afef94ca93d46d0fcfbe",
+      "tokenVersion": 1,
+      "createdAt": "2026-12-01T20:36:00.988Z",
+      "updatedAt": "2026-12-01T20:36:00.988Z"
     }
   }
 }

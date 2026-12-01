@@ -1,6 +1,9 @@
 import type {
   AiAnalyzeApiResponse,
   AlertThresholds,
+  AuthLoginResponse,
+  AuthStatusResponse,
+  AuthUser,
   DispatchedAlertLog,
   EquipmentId,
   FarmInsightBundle,
@@ -16,26 +19,149 @@ import type {
   SeasonalEnsoOutlook,
   SlopeClass,
   SyncQueueMutation,
+  UserRole,
   WaterAvailability,
   YieldSensitivity,
 } from '../types/agronomy';
 
-async function apiJson<T>(url: string, init?: RequestInit): Promise<T> {
+// Session token is held strictly in JS memory (never stored in localStorage/sessionStorage)
+let inMemoryAuthToken: string | null = null;
+let onUnauthorizedCallback: (() => void) | null = null;
+
+export function setAuthToken(token: string | null): void {
+  inMemoryAuthToken = token;
+}
+
+export function getAuthHeaders(): Record<string, string> {
+  return inMemoryAuthToken
+    ? {Authorization: `Bearer ${inMemoryAuthToken}`}
+    : {};
+}
+
+export function setUnauthorizedHandler(cb: (() => void) | null): void {
+  onUnauthorizedCallback = cb;
+}
+
+async function apiJson<T>(
+  url: string,
+  init?: RequestInit,
+  options?: {skipAuthTrigger?: boolean}
+): Promise<T> {
   const res = await fetch(url, {
     ...init,
     headers: {
       'Content-Type': 'application/json',
+      ...getAuthHeaders(),
       ...(init?.headers ?? {}),
     },
   });
 
   const data = (await res.json()) as T & {error?: string; details?: string[]};
   if (!res.ok) {
+    if (res.status === 401 && !options?.skipAuthTrigger && onUnauthorizedCallback) {
+      onUnauthorizedCallback();
+    }
     const detailMsg = data.details?.length ? `: ${data.details.join(', ')}` : '';
     throw new Error(`${data.error || `HTTP ${res.status}`}${detailMsg}`);
   }
   return data;
 }
+
+// ============================================================================
+// Authentication & Admin User Management API
+// ============================================================================
+
+export function fetchAuthStatusApi(): Promise<AuthStatusResponse> {
+  return apiJson('/api/auth/status', undefined, {skipAuthTrigger: true});
+}
+
+export function setupAdminApi(input: {
+  username: string;
+  displayName: string;
+  password: string;
+}): Promise<AuthLoginResponse> {
+  return apiJson(
+    '/api/auth/setup-admin',
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+    {skipAuthTrigger: true}
+  );
+}
+
+export function loginApi(input: {
+  username: string;
+  password: string;
+}): Promise<AuthLoginResponse> {
+  return apiJson(
+    '/api/auth/login',
+    {
+      method: 'POST',
+      body: JSON.stringify(input),
+    },
+    {skipAuthTrigger: true}
+  );
+}
+
+export function logoutApi(): Promise<{ok: boolean}> {
+  return apiJson(
+    '/api/auth/logout',
+    {method: 'POST'},
+    {skipAuthTrigger: true}
+  );
+}
+
+export function listAdminUsersApi(): Promise<{users: AuthUser[]}> {
+  return apiJson('/api/admin/users');
+}
+
+export function createAdminUserApi(input: {
+  username: string;
+  displayName: string;
+  password: string;
+  role: UserRole;
+}): Promise<{user: AuthUser; users: AuthUser[]}> {
+  return apiJson('/api/admin/users', {
+    method: 'POST',
+    body: JSON.stringify(input),
+  });
+}
+
+export function updateAdminUserRoleApi(
+  userId: string,
+  role: UserRole
+): Promise<{user: AuthUser; users: AuthUser[]}> {
+  return apiJson(`/api/admin/users/${encodeURIComponent(userId)}`, {
+    method: 'PATCH',
+    body: JSON.stringify({role}),
+  });
+}
+
+export function resetAdminUserPasswordApi(
+  userId: string,
+  newPassword: string
+): Promise<{ok: boolean; user: AuthUser}> {
+  return apiJson(
+    `/api/admin/users/${encodeURIComponent(userId)}/reset-password`,
+    {
+      method: 'POST',
+      body: JSON.stringify({newPassword}),
+    }
+  );
+}
+
+export function deleteAdminUserApi(
+  userId: string
+): Promise<{removed: boolean; users: AuthUser[]}> {
+  return apiJson(`/api/admin/users/${encodeURIComponent(userId)}`, {
+    method: 'DELETE',
+  });
+}
+
+// ============================================================================
+// Farm Profiles, Telemetry & Agronomy API
+// ============================================================================
 
 export function fetchFarmsBootstrap(farmId?: string): Promise<{
   farms: FarmProfileSummary[];
@@ -192,5 +318,3 @@ export function fetchSeasonalOutlookApi(loc: {
   });
   return apiJson(`/api/seasonal-outlook?${qs.toString()}`);
 }
-
-

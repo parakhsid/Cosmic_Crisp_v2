@@ -309,6 +309,7 @@ export interface FarmSettings {
 
 export interface FarmProfileRecord {
   id: string;
+  ownerUserId?: string;
   name: string;
   createdAt: string;
   updatedAt: string;
@@ -587,5 +588,28 @@ export interface PestStrategyResult {
   threats: RegionalThreatProfile[];
   prepChecklist: PestPrepChecklistItem[];
 }
+
+export type UserRole = 'admin' | 'farmer';
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  createdAt: string;
+  updatedAt: string;
+  farmCount?: number;
+}
+
+export interface AuthStatusResponse {
+  needsAdminSetup: boolean;
+  envAdminConfigured: boolean;
+}
+
+export interface AuthLoginResponse {
+  token: string;
+  user: AuthUser;
+}
+
 
 

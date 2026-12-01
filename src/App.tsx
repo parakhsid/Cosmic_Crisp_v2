@@ -4,6 +4,8 @@ import {AlertsAndOfflineView} from './components/AlertsAndOfflineView';
 import {ClimateAnalyticsView} from './components/ClimateAnalyticsView';
 import {FarmLogView} from './components/FarmLogView';
 import {IrrigationPlannerView} from './components/IrrigationPlannerView';
+import {LoginScreen} from './components/LoginScreen';
+import {ManageUsersModal} from './components/ManageUsersModal';
 import {MobileBottomNav} from './components/MobileBottomNav';
 import {OverviewDashboard} from './components/OverviewDashboard';
 import {PestDiseaseView} from './components/PestDiseaseView';
@@ -22,10 +24,15 @@ import {
   appendAlertHistoryApi,
   createFarmApi,
   deleteHarvestLogApi,
+  fetchAuthStatusApi,
   fetchFarmsBootstrap,
   fetchSeasonalOutlookApi,
+  getAuthHeaders,
+  logoutApi,
   patchFarmSettingsApi,
   predictNextCropsApi,
+  setAuthToken,
+  setUnauthorizedHandler,
   syncOfflineMutationsApi,
   updateAlertThresholdsApi,
 } from './lib/apiClient';
@@ -52,6 +59,9 @@ import {
 import {evaluateWeatherAlerts, predictNextCrops} from './lib/statisticalModel';
 import type {
   AlertThresholds,
+  AuthLoginResponse,
+  AuthStatusResponse,
+  AuthUser,
   CachedFarmPack,
   CropPrediction,
   DispatchedAlertLog,
@@ -98,48 +108,43 @@ export default function App() {
   const [simulateOffline, setSimulateOffline] = useState(false);
   const isOfflineActive = !isOnline || simulateOffline;
 
-  const [farms, setFarms] = useState<FarmProfileSummary[]>(() => {
-    try {
-      const cached = localStorage.getItem('cosmic_crisp_farms_cache');
-      if (cached) {
-        const parsed = JSON.parse(cached) as FarmProfileSummary[];
-        if (Array.isArray(parsed) && parsed.length > 0) {
-          return parsed;
-        }
-      }
-    } catch {
-      // Fall back to default farm summary
-    }
-    return [
-      {
-        id: DEFAULT_FARM_ID,
-        name: 'North 40 · Story County, IA',
-        locationName: GLOBAL_FARM_HUBS[0].name,
-        updatedAt: new Date().toISOString(),
-      },
-    ];
+  // Authentication state (token stays strictly in JS memory inside apiClient)
+  const [authUser, setAuthUser] = useState<AuthUser | null>(null);
+  const [authChecking, setAuthChecking] = useState(true);
+  const [authStatus, setAuthStatus] = useState<AuthStatusResponse>({
+    needsAdminSetup: false,
+    envAdminConfigured: false,
   });
-  const [activeFarmId, setActiveFarmId] = useState<string>(() => {
-    return localStorage.getItem('cosmic_crisp_active_farm_id') || DEFAULT_FARM_ID;
-  });
+  const [sessionNotice, setSessionNotice] = useState<string | null>(null);
+  const [showManageUsers, setShowManageUsers] = useState(false);
+
+  const [farms, setFarms] = useState<FarmProfileSummary[]>([]);
+  const [activeFarmId, setActiveFarmId] = useState<string>(DEFAULT_FARM_ID);
 
   const updateFarmsList = useCallback(
     (
       next:
         | FarmProfileSummary[]
-        | ((prev: FarmProfileSummary[]) => FarmProfileSummary[])
+        | ((prev: FarmProfileSummary[]) => FarmProfileSummary[]),
+      ownerId?: string
     ) => {
+      const uid = ownerId ?? authUser?.id;
       setFarms((prev) => {
         const resolved = typeof next === 'function' ? next(prev) : next;
-        try {
-          localStorage.setItem('cosmic_crisp_farms_cache', JSON.stringify(resolved));
-        } catch {
-          // Ignore storage quota errors
+        if (uid) {
+          try {
+            localStorage.setItem(
+              `cosmic_crisp_farms_cache_${uid}`,
+              JSON.stringify(resolved)
+            );
+          } catch {
+            // Ignore storage quota errors
+          }
         }
         return resolved;
       });
     },
-    []
+    [authUser?.id]
   );
 
   const [lang, setLang] = useState<LanguageCode>(() => {
@@ -232,7 +237,10 @@ export default function App() {
       activeSavedLocationRef.current = farm.location;
       setIsPreviewingLocation(false);
       setActiveFarmId(farm.id);
-      localStorage.setItem('cosmic_crisp_active_farm_id', farm.id);
+      const ownerKey = farm.ownerUserId ?? authUser?.id;
+      if (ownerKey) {
+        localStorage.setItem(`cosmic_crisp_active_farm_id_${ownerKey}`, farm.id);
+      }
       setSelectedLocation(farm.location);
       setCurrentCropId(farm.settings.currentCropId);
       setHarvestMonth(farm.settings.harvestMonth);
@@ -262,10 +270,93 @@ export default function App() {
       setThresholds(farm.alertThresholds);
       setHarvestLogs(farm.harvestLogs);
       setAlertHistory(farm.alertHistory);
-      void saveFarmProfileCache(farm);
+      void saveFarmProfileCache(
+        ownerKey && !farm.ownerUserId ? {...farm, ownerUserId: ownerKey} : farm
+      );
     },
-    [normalizeSeededFarm]
+    [normalizeSeededFarm, authUser?.id]
   );
+
+  // Check authentication status on initial mount (determines login vs. first-run Admin setup)
+  const refreshAuthStatus = useCallback(async () => {
+    try {
+      const status = await fetchAuthStatusApi();
+      setAuthStatus(status);
+    } catch {
+      setAuthStatus({needsAdminSetup: false, envAdminConfigured: false});
+    } finally {
+      setAuthChecking(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshAuthStatus();
+  }, [refreshAuthStatus]);
+
+  const resetWorkspaceOnSignOut = useCallback(
+    (notice?: string | null) => {
+      setAuthToken(null);
+      hydratedRef.current = false;
+      setAuthUser(null);
+      setShowManageUsers(false);
+      setFarms([]);
+      setActiveFarmId(DEFAULT_FARM_ID);
+      setBundle(null);
+      setSeasonalOutlook(null);
+      setHarvestLogs([]);
+      setAlertHistory([]);
+      setServerPredictions(null);
+      setServerAlerts(null);
+      setActiveTab('overview');
+      setSessionNotice(notice ?? null);
+      void refreshAuthStatus();
+    },
+    [refreshAuthStatus]
+  );
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      resetWorkspaceOnSignOut(
+        'Your session expired or was revoked. Please sign in again.'
+      );
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [resetWorkspaceOnSignOut]);
+
+  const handleAuthenticated = useCallback((auth: AuthLoginResponse) => {
+    setAuthToken(auth.token);
+    hydratedRef.current = false;
+    setSessionNotice(null);
+    setAuthStatus((prev) => ({...prev, needsAdminSetup: false}));
+    try {
+      const savedFarmsRaw = localStorage.getItem(
+        `cosmic_crisp_farms_cache_${auth.user.id}`
+      );
+      if (savedFarmsRaw) {
+        const parsed = JSON.parse(savedFarmsRaw) as FarmProfileSummary[];
+        if (Array.isArray(parsed)) setFarms(parsed);
+      } else {
+        setFarms([]);
+      }
+      const savedActiveId = localStorage.getItem(
+        `cosmic_crisp_active_farm_id_${auth.user.id}`
+      );
+      setActiveFarmId(savedActiveId || '');
+    } catch {
+      setFarms([]);
+      setActiveFarmId('');
+    }
+    setAuthUser(auth.user);
+  }, []);
+
+  const handleSignOut = useCallback(async () => {
+    try {
+      await logoutApi();
+    } catch {
+      // Proceed with local session teardown even if offline
+    }
+    resetWorkspaceOnSignOut(null);
+  }, [resetWorkspaceOnSignOut]);
 
   // Refresh pending sync queue badge count
   const refreshSyncQueueCount = useCallback(async () => {
@@ -276,17 +367,23 @@ export default function App() {
     }
   }, [isOfflineActive]);
 
-  // Bootstrap active farm from backend JSON DB (or IndexedDB cache if offline)
+  // Bootstrap active farm from backend JSON DB (or user-scoped IndexedDB cache if offline)
   const bootstrapFarm = useCallback(
     async (targetFarmId?: string) => {
-      const desiredId = targetFarmId ?? activeFarmId;
+      if (!authUser) return;
+      const ownerId = authUser.id;
+      const desiredId =
+        targetFarmId ??
+        (activeFarmId ||
+          localStorage.getItem(`cosmic_crisp_active_farm_id_${ownerId}`) ||
+          undefined);
       try {
         if (!isOfflineActive) {
           let data = await fetchFarmsBootstrap(desiredId);
           const serverIds = new Set(data.farms.map((f) => f.id));
-          const cachedAll = await listFarmProfileCaches();
+          const cachedAll = await listFarmProfileCaches(ownerId);
 
-          // Reconcile any custom client-created farms missing on the server
+          // Reconcile any custom client-created farms owned by this user missing on the server
           let restoredAny = false;
           for (const cachedFarm of cachedAll) {
             const {farm: cleanFarm, healed} = normalizeSeededFarm(cachedFarm);
@@ -316,7 +413,7 @@ export default function App() {
             data = await fetchFarmsBootstrap(desiredId);
           }
 
-          updateFarmsList(data.farms);
+          updateFarmsList(data.farms, ownerId);
           if (data.activeFarm) {
             applyFarmRecordToState(data.activeFarm);
           }
@@ -324,10 +421,10 @@ export default function App() {
           return;
         }
       } catch {
-        // Fall through to IndexedDB offline cache
+        // Fall through to user-scoped IndexedDB offline cache
       }
 
-      const cachedList = await listFarmProfileCaches();
+      const cachedList = await listFarmProfileCaches(ownerId);
       if (cachedList.length) {
         updateFarmsList(
           cachedList.map((f) => ({
@@ -335,15 +432,18 @@ export default function App() {
             name: f.name,
             locationName: f.location.name,
             updatedAt: f.updatedAt,
-          }))
+          })),
+          ownerId
         );
         const match =
-          (await getFarmProfileCache(desiredId)) ?? cachedList[0];
+          (desiredId ? await getFarmProfileCache(desiredId, ownerId) : null) ??
+          cachedList[0];
         if (match) applyFarmRecordToState(match);
       }
       hydratedRef.current = true;
     },
     [
+      authUser,
       activeFarmId,
       isOfflineActive,
       applyFarmRecordToState,
@@ -353,18 +453,19 @@ export default function App() {
   );
 
   useEffect(() => {
+    if (!authUser) return;
     void (async () => {
       const [packs] = await Promise.all([listFarmPacks(), bootstrapFarm()]);
       setSavedPacks(packs);
       await refreshSyncQueueCount();
     })();
-    // Run once on initial mount
+    // Re-bootstrap whenever the signed-in user changes
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [authUser?.id]);
 
   // Auto-sync queued IndexedDB mutations as soon as connectivity returns
   useEffect(() => {
-    if (isOfflineActive || !hydratedRef.current) return;
+    if (!authUser || isOfflineActive || !hydratedRef.current) return;
 
     let cancelled = false;
     void (async () => {
@@ -411,12 +512,14 @@ export default function App() {
   // Persist current farm snapshot into IndexedDB cache on local changes
   const updateLocalFarmCache = useCallback(
     async (mutator: (prev: FarmProfileRecord) => FarmProfileRecord) => {
-      const existing = await getFarmProfileCache(activeFarmId);
+      if (!authUser || !activeFarmId) return;
+      const existing = await getFarmProfileCache(activeFarmId, authUser.id);
       const base: FarmProfileRecord = existing ?? {
         id: activeFarmId,
+        ownerUserId: authUser.id,
         name:
           farms.find((f) => f.id === activeFarmId)?.name ??
-          'North 40 · Story County, IA',
+          'My Farm · Story County, IA',
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         location: selectedLocation,
@@ -459,6 +562,7 @@ export default function App() {
       thresholds,
       harvestLogs,
       alertHistory,
+      authUser,
     ]
   );
 
@@ -509,7 +613,7 @@ export default function App() {
       } catch (err) {
         const msg = err instanceof Error ? err.message : '';
         if (msg.toLowerCase().includes('not found')) {
-          const cached = await getFarmProfileCache(activeFarmId);
+          const cached = await getFarmProfileCache(activeFarmId, authUser?.id);
           if (cached) {
             try {
               const restored = await createFarmApi({
@@ -672,7 +776,9 @@ export default function App() {
           region: loc.region,
           country: loc.country,
         });
-        const res = await fetch(`/api/farm-insights?${params.toString()}`);
+        const res = await fetch(`/api/farm-insights?${params.toString()}`, {
+          headers: getAuthHeaders(),
+        });
         if (!res.ok) throw new Error('Upstream error');
         const data = (await res.json()) as FarmInsightBundle;
         setBundle(data);
@@ -694,8 +800,9 @@ export default function App() {
   );
 
   useEffect(() => {
+    if (!authUser) return;
     void loadFarmInsights(selectedLocation, isOfflineActive);
-  }, [selectedLocation, isOfflineActive, loadFarmInsights]);
+  }, [authUser, selectedLocation, isOfflineActive, loadFarmInsights]);
 
   // Load 6-month NOAA ONI + Open-Meteo Seasonal ensemble outlook (with offline cache fallback)
   const loadSeasonalOutlook = useCallback(
@@ -735,8 +842,9 @@ export default function App() {
   );
 
   useEffect(() => {
+    if (!authUser) return;
     void loadSeasonalOutlook(selectedLocation, isOfflineActive);
-  }, [selectedLocation, isOfflineActive, loadSeasonalOutlook]);
+  }, [authUser, selectedLocation, isOfflineActive, loadSeasonalOutlook]);
 
   const handleUpdateIrrigationPlan = useCallback(
     async (next: IrrigationPlanSettings) => {
@@ -827,7 +935,7 @@ export default function App() {
   useEffect(() => {
     setServerPredictions(null);
     setServerAlerts(null);
-    if (!bundle || isOfflineActive) {
+    if (!authUser || !bundle || isOfflineActive) {
       return;
     }
 
@@ -875,6 +983,7 @@ export default function App() {
     prioritizeOwnedEquipment,
     recentHistoryCropIds,
     thresholds,
+    authUser,
   ]);
 
   const predictions = serverPredictions ?? localPredictions;
@@ -1124,6 +1233,34 @@ export default function App() {
     });
   };
 
+  if (authChecking) {
+    return (
+      <div className="flex min-h-screen flex-col items-center justify-center bg-[#F8FAFC] text-[#0F172A]">
+        <div className="flex items-center gap-3">
+          <img
+            src="/icon.svg"
+            alt="Cosmic Crisp logo"
+            className="h-10 w-10 rounded-xl"
+          />
+          <span className="font-display text-xl font-extrabold tracking-tight">
+            Cosmic Crisp
+          </span>
+        </div>
+        <p className="mt-3 text-xs text-[#64748B]">Loading workspace...</p>
+      </div>
+    );
+  }
+
+  if (!authUser) {
+    return (
+      <LoginScreen
+        needsAdminSetup={authStatus.needsAdminSetup}
+        onAuthenticated={handleAuthenticated}
+        sessionNotice={sessionNotice}
+      />
+    );
+  }
+
   return (
     <div className="min-h-screen bg-[#F8FAFC] text-[#0F172A] pb-20 md:pb-10">
       <TopBar
@@ -1155,7 +1292,17 @@ export default function App() {
         onCreateFarm={handleCreateFarm}
         syncState={syncState}
         pendingSyncCount={pendingSyncCount}
+        currentUser={authUser}
+        onOpenManageUsers={() => setShowManageUsers(true)}
+        onSignOut={() => void handleSignOut()}
       />
+
+      {showManageUsers && authUser.role === 'admin' && (
+        <ManageUsersModal
+          currentUser={authUser}
+          onClose={() => setShowManageUsers(false)}
+        />
+      )}
 
       <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6 lg:px-8">
         {activeTab === 'overview' && (

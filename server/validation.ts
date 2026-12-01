@@ -911,3 +911,113 @@ export function validateAiAnalyzeRequest(
   };
 }
 
+const USERNAME_PATTERN = /^[a-zA-Z0-9._-]{3,32}$/;
+
+export function validateLoginInput(
+  body: unknown
+): ValidationResult<{username: string; password: string}> {
+  if (!isRecord(body)) {
+    return {valid: false, errors: ['Request body must be a JSON object']};
+  }
+  const errors: string[] = [];
+  const username = typeof body.username === 'string' ? body.username.trim() : '';
+  const password = typeof body.password === 'string' ? body.password : '';
+  if (!username || username.length > 64) {
+    errors.push('username is required');
+  }
+  if (!password || password.length > 128) {
+    errors.push('password is required');
+  }
+  if (errors.length) return {valid: false, errors};
+  return {valid: true, data: {username, password}};
+}
+
+export function validateSetupAdminInput(
+  body: unknown
+): ValidationResult<{username: string; displayName: string; password: string}> {
+  if (!isRecord(body)) {
+    return {valid: false, errors: ['Request body must be a JSON object']};
+  }
+  const errors: string[] = [];
+  const username = typeof body.username === 'string' ? body.username.trim() : '';
+  const displayName =
+    typeof body.displayName === 'string' && body.displayName.trim()
+      ? body.displayName.trim()
+      : username;
+  const password = typeof body.password === 'string' ? body.password : '';
+
+  if (!USERNAME_PATTERN.test(username)) {
+    errors.push(
+      'username must be 3-32 characters (letters, numbers, dots, underscores, or hyphens)'
+    );
+  }
+  if (displayName.length < 1 || displayName.length > 80) {
+    errors.push('displayName must be between 1 and 80 characters');
+  }
+  if (password.length < 8 || password.length > 128) {
+    errors.push('password must be between 8 and 128 characters');
+  }
+
+  if (errors.length) return {valid: false, errors};
+  return {valid: true, data: {username, displayName, password}};
+}
+
+export function validateCreateUserInput(
+  body: unknown
+): ValidationResult<{
+  username: string;
+  displayName: string;
+  password: string;
+  role: 'admin' | 'farmer';
+}> {
+  if (!isRecord(body)) {
+    return {valid: false, errors: ['Request body must be a JSON object']};
+  }
+  const baseCheck = validateSetupAdminInput(body);
+  const errors = baseCheck.valid ? [] : [...baseCheck.errors];
+  const roleRaw = body.role === undefined ? 'farmer' : body.role;
+  if (roleRaw !== 'admin' && roleRaw !== 'farmer') {
+    errors.push('role must be admin or farmer');
+  }
+  if (errors.length || !baseCheck.valid) {
+    return {valid: false, errors};
+  }
+  return {
+    valid: true,
+    data: {
+      ...baseCheck.data,
+      role: roleRaw as 'admin' | 'farmer',
+    },
+  };
+}
+
+export function validateUpdateUserRoleInput(
+  body: unknown
+): ValidationResult<{role: 'admin' | 'farmer'}> {
+  if (!isRecord(body)) {
+    return {valid: false, errors: ['Request body must be a JSON object']};
+  }
+  if (body.role !== 'admin' && body.role !== 'farmer') {
+    return {valid: false, errors: ['role must be admin or farmer']};
+  }
+  return {valid: true, data: {role: body.role}};
+}
+
+export function validateResetPasswordInput(
+  body: unknown
+): ValidationResult<{newPassword: string}> {
+  if (!isRecord(body)) {
+    return {valid: false, errors: ['Request body must be a JSON object']};
+  }
+  const newPassword =
+    typeof body.newPassword === 'string' ? body.newPassword : '';
+  if (newPassword.length < 8 || newPassword.length > 128) {
+    return {
+      valid: false,
+      errors: ['newPassword must be between 8 and 128 characters'],
+    };
+  }
+  return {valid: true, data: {newPassword}};
+}
+
+

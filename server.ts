@@ -4,17 +4,38 @@ import http from 'node:http';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {
+  createAuthMiddleware,
+  getEnvAdminUsername,
+  isEnvAdminConfigured,
+  signSessionToken,
+  toPublicUser,
+  verifyEnvAdminPassword,
+  verifyPassword,
+  type AuthenticatedRequest,
+} from './server/auth.ts';
+import {
   addHarvestLog,
   appendAlertHistory,
   applySyncMutations,
+  bumpUserTokenVersion,
   checkDbHealth,
   createFarmProfile,
+  createUser,
   DEFAULT_THRESHOLDS,
+  deleteUser,
+  ensureEnvAdminUser,
   getFarmById,
+  getUserById,
+  getUserByUsername,
+  hasAnyAdmin,
   listFarmSummaries,
+  listUsersWithFarmCounts,
   patchFarmSettings,
   removeHarvestLog,
+  resetUserPassword,
+  setupInitialAdmin,
   updateAlertThresholds,
+  updateUserRole,
 } from './server/db.ts';
 import {
   analyzeGeospatialWithGemini,
@@ -27,11 +48,16 @@ import {
   validateAlertHistoryEntry,
   validateAlertThresholds,
   validateCreateFarm,
+  validateCreateUserInput,
   validateGeospatialIngestRequest,
   validateHarvestLogInput,
+  validateLoginInput,
   validatePredictRequest,
+  validateResetPasswordInput,
   validateSettingsPatch,
+  validateSetupAdminInput,
   validateSyncMutations,
+  validateUpdateUserRoleInput,
 } from './server/validation.ts';
 import {
   GLOBAL_FARM_HUBS,
@@ -745,8 +771,205 @@ async function startServer() {
     }
   });
 
+  // Ensure env-configured admin user exists on startup if ADMIN_INITIAL_PASSWORD is set
+  if (isEnvAdminConfigured()) {
+    await ensureEnvAdminUser();
+  }
+
+  const {requireAuth, requireAdmin} = createAuthMiddleware(getUserById);
+
+  // ============================================================================
+  // Authentication & Session Endpoints (No Self-Service Sign-Up)
+  // ============================================================================
+
+  app.get('/api/auth/status', async (_req, res) => {
+    const envAdminConfigured = isEnvAdminConfigured();
+    const adminExists = await hasAnyAdmin();
+    res.json({
+      needsAdminSetup: !envAdminConfigured && !adminExists,
+      envAdminConfigured,
+    });
+  });
+
+  app.post('/api/auth/setup-admin', async (req, res) => {
+    const check = validateSetupAdminInput(req.body);
+    if (!check.valid) {
+      res.status(400).json({error: 'Validation failed', details: check.errors});
+      return;
+    }
+    const result = await setupInitialAdmin(check.data);
+    if (!result.ok) {
+      res.status(result.status).json({error: result.error});
+      return;
+    }
+    const token = signSessionToken(result.user);
+    res.status(201).json({
+      token,
+      user: toPublicUser(result.user),
+    });
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    const check = validateLoginInput(req.body);
+    if (!check.valid) {
+      res.status(400).json({error: 'Validation failed', details: check.errors});
+      return;
+    }
+
+    const {username, password} = check.data;
+
+    // Configured ADMIN_INITIAL_PASSWORD always overrides any fallback DB credential
+    if (
+      isEnvAdminConfigured() &&
+      username.toLowerCase() === getEnvAdminUsername().toLowerCase()
+    ) {
+      if (!verifyEnvAdminPassword(password)) {
+        res.status(401).json({error: 'Invalid username or password'});
+        return;
+      }
+      const envAdmin = await ensureEnvAdminUser();
+      if (!envAdmin) {
+        res.status(500).json({error: 'Unable to initialize administrator account'});
+        return;
+      }
+      const token = signSessionToken(envAdmin);
+      res.json({token, user: toPublicUser(envAdmin)});
+      return;
+    }
+
+    const user = await getUserByUsername(username);
+    if (!user) {
+      res.status(401).json({error: 'Invalid username or password'});
+      return;
+    }
+
+    const valid = await verifyPassword(
+      password,
+      user.passwordSalt,
+      user.passwordHash
+    );
+    if (!valid) {
+      res.status(401).json({error: 'Invalid username or password'});
+      return;
+    }
+
+    const token = signSessionToken(user);
+    res.json({token, user: toPublicUser(user)});
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({user: req.authUser});
+  });
+
+  app.post('/api/auth/logout', requireAuth, async (req: AuthenticatedRequest, res) => {
+    if (req.authUser) {
+      await bumpUserTokenVersion(req.authUser.id);
+    }
+    res.json({ok: true});
+  });
+
+  // ============================================================================
+  // Admin-Only User Management Endpoints
+  // ============================================================================
+
+  app.get(
+    '/api/admin/users',
+    requireAuth,
+    requireAdmin,
+    async (_req: AuthenticatedRequest, res) => {
+      const users = await listUsersWithFarmCounts();
+      res.json({users});
+    }
+  );
+
+  app.post(
+    '/api/admin/users',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      const check = validateCreateUserInput(req.body);
+      if (!check.valid) {
+        res.status(400).json({error: 'Validation failed', details: check.errors});
+        return;
+      }
+      const result = await createUser(check.data);
+      if (!result.ok) {
+        res.status(result.status).json({error: result.error});
+        return;
+      }
+      const users = await listUsersWithFarmCounts();
+      res.status(201).json({
+        user: toPublicUser(result.user, 1),
+        users,
+      });
+    }
+  );
+
+  app.patch(
+    '/api/admin/users/:userId',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      const check = validateUpdateUserRoleInput(req.body);
+      if (!check.valid) {
+        res.status(400).json({error: 'Validation failed', details: check.errors});
+        return;
+      }
+      const result = await updateUserRole(req.params.userId, check.data.role);
+      if (!result.ok) {
+        res.status(result.status).json({error: result.error});
+        return;
+      }
+      const users = await listUsersWithFarmCounts();
+      res.json({
+        user: toPublicUser(result.user),
+        users,
+      });
+    }
+  );
+
+  app.post(
+    '/api/admin/users/:userId/reset-password',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      const check = validateResetPasswordInput(req.body);
+      if (!check.valid) {
+        res.status(400).json({error: 'Validation failed', details: check.errors});
+        return;
+      }
+      const result = await resetUserPassword(
+        req.params.userId,
+        check.data.newPassword
+      );
+      if (!result.ok) {
+        res.status(result.status).json({error: result.error});
+        return;
+      }
+      res.json({
+        ok: true,
+        user: toPublicUser(result.user),
+      });
+    }
+  );
+
+  app.delete(
+    '/api/admin/users/:userId',
+    requireAuth,
+    requireAdmin,
+    async (req: AuthenticatedRequest, res) => {
+      const result = await deleteUser(req.params.userId, req.authUser!.id);
+      if (!result.ok) {
+        res.status(result.status).json({error: result.error});
+        return;
+      }
+      const users = await listUsersWithFarmCounts();
+      res.json({removed: true, users});
+    }
+  );
+
   // Geocoding (supports any named place on Earth via Open-Meteo + direct lat, lon coordinates)
-  app.get('/api/geocode', async (req, res) => {
+  app.get('/api/geocode', requireAuth, async (req: AuthenticatedRequest, res) => {
     const query = String(req.query.q || '').trim();
     if (!query) {
       res.json({results: GLOBAL_FARM_HUBS.slice(0, 8)});
@@ -832,7 +1055,7 @@ async function startServer() {
   });
 
   // Dedicated Open-Meteo Next 10-Day Weather Forecast for any coordinate on Earth
-  app.get('/api/weather', async (req, res) => {
+  app.get('/api/weather', requireAuth, async (req: AuthenticatedRequest, res) => {
     const lat = Number(req.query.lat);
     const lon = Number(req.query.lon);
     const requestedDays = Number(req.query.days ?? 10);
@@ -898,7 +1121,7 @@ async function startServer() {
   });
 
   // Satellite, Soil, Terrain & 16-day Weather Insights (validated coordinates)
-  app.get('/api/farm-insights', async (req, res) => {
+  app.get('/api/farm-insights', requireAuth, async (req: AuthenticatedRequest, res) => {
     const lat = Number(req.query.lat ?? 42.036);
     const lon = Number(req.query.lon ?? -93.465);
     if (
@@ -928,7 +1151,7 @@ async function startServer() {
   });
 
   // Live NOAA CPC ENSO + Open-Meteo 6-Month Seasonal Water Outlook
-  app.get('/api/seasonal-outlook', async (req, res) => {
+  app.get('/api/seasonal-outlook', requireAuth, async (req: AuthenticatedRequest, res) => {
     const lat = Number(req.query.lat ?? 42.036);
     const lon = Number(req.query.lon ?? -93.465);
     if (
@@ -974,33 +1197,39 @@ async function startServer() {
     res.json(outlook);
   });
 
-  // Farm Profiles List + Active Farm Bootstrapping
-  app.get('/api/farms', async (req, res) => {
-    const farms = await listFarmSummaries();
+  // Farm Profiles List + Active Farm Bootstrapping (Private Per-User)
+  app.get('/api/farms', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const ownerUserId = req.authUser!.id;
+    const farms = await listFarmSummaries(ownerUserId);
     const requestedId =
       typeof req.query.farmId === 'string' ? req.query.farmId : farms[0]?.id;
-    const activeFarm = requestedId ? await getFarmById(requestedId) : null;
+    const activeFarm = requestedId
+      ? await getFarmById(requestedId, ownerUserId)
+      : null;
     res.json({
       farms,
-      activeFarm: activeFarm ?? (farms[0] ? await getFarmById(farms[0].id) : null),
+      activeFarm:
+        activeFarm ??
+        (farms[0] ? await getFarmById(farms[0].id, ownerUserId) : null),
     });
   });
 
   // Create New Farm Profile
-  app.post('/api/farms', async (req, res) => {
+  app.post('/api/farms', requireAuth, async (req: AuthenticatedRequest, res) => {
     const check = validateCreateFarm(req.body);
     if (!check.valid) {
       res.status(400).json({error: 'Validation failed', details: check.errors});
       return;
     }
-    const farm = await createFarmProfile(check.data);
-    const farms = await listFarmSummaries();
+    const ownerUserId = req.authUser!.id;
+    const farm = await createFarmProfile(check.data, ownerUserId);
+    const farms = await listFarmSummaries(ownerUserId);
     res.status(201).json({farm, farms});
   });
 
   // Get Single Farm Profile
-  app.get('/api/farms/:farmId', async (req, res) => {
-    const farm = await getFarmById(req.params.farmId);
+  app.get('/api/farms/:farmId', requireAuth, async (req: AuthenticatedRequest, res) => {
+    const farm = await getFarmById(req.params.farmId, req.authUser!.id);
     if (!farm) {
       res.status(404).json({error: 'Farm profile not found'});
       return;
@@ -1009,103 +1238,155 @@ async function startServer() {
   });
 
   // Update Farm Settings / Location / Equipment / Labor / Water / Slope
-  app.patch('/api/farms/:farmId/settings', async (req, res) => {
-    const check = validateSettingsPatch(req.body);
-    if (!check.valid) {
-      res.status(400).json({error: 'Validation failed', details: check.errors});
-      return;
+  app.patch(
+    '/api/farms/:farmId/settings',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const check = validateSettingsPatch(req.body);
+      if (!check.valid) {
+        res.status(400).json({error: 'Validation failed', details: check.errors});
+        return;
+      }
+      const farm = await patchFarmSettings(
+        req.params.farmId,
+        check.data,
+        req.authUser!.id
+      );
+      if (!farm) {
+        res.status(404).json({error: 'Farm profile not found'});
+        return;
+      }
+      res.json({farm});
     }
-    const farm = await patchFarmSettings(req.params.farmId, check.data);
-    if (!farm) {
-      res.status(404).json({error: 'Farm profile not found'});
-      return;
-    }
-    res.json({farm});
-  });
+  );
 
   // Harvest Logs CRUD
-  app.get('/api/farms/:farmId/logs', async (req, res) => {
-    const farm = await getFarmById(req.params.farmId);
-    if (!farm) {
-      res.status(404).json({error: 'Farm profile not found'});
-      return;
+  app.get(
+    '/api/farms/:farmId/logs',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const farm = await getFarmById(req.params.farmId, req.authUser!.id);
+      if (!farm) {
+        res.status(404).json({error: 'Farm profile not found'});
+        return;
+      }
+      res.json({logs: farm.harvestLogs});
     }
-    res.json({logs: farm.harvestLogs});
-  });
+  );
 
-  app.post('/api/farms/:farmId/logs', async (req, res) => {
-    const check = validateHarvestLogInput(req.body);
-    if (!check.valid) {
-      res.status(400).json({error: 'Validation failed', details: check.errors});
-      return;
+  app.post(
+    '/api/farms/:farmId/logs',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const check = validateHarvestLogInput(req.body);
+      if (!check.valid) {
+        res.status(400).json({error: 'Validation failed', details: check.errors});
+        return;
+      }
+      const farm = await addHarvestLog(
+        req.params.farmId,
+        check.data,
+        req.authUser!.id
+      );
+      if (!farm) {
+        res.status(404).json({error: 'Farm profile not found'});
+        return;
+      }
+      res.status(201).json({log: check.data, logs: farm.harvestLogs});
     }
-    const farm = await addHarvestLog(req.params.farmId, check.data);
-    if (!farm) {
-      res.status(404).json({error: 'Farm profile not found'});
-      return;
-    }
-    res.status(201).json({log: check.data, logs: farm.harvestLogs});
-  });
+  );
 
-  app.delete('/api/farms/:farmId/logs/:logId', async (req, res) => {
-    const result = await removeHarvestLog(req.params.farmId, req.params.logId);
-    if (!result) {
-      res.status(404).json({error: 'Farm profile not found'});
-      return;
+  app.delete(
+    '/api/farms/:farmId/logs/:logId',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const result = await removeHarvestLog(
+        req.params.farmId,
+        req.params.logId,
+        req.authUser!.id
+      );
+      if (!result) {
+        res.status(404).json({error: 'Farm profile not found'});
+        return;
+      }
+      if (!result.removed) {
+        res.status(404).json({error: 'Harvest log entry not found'});
+        return;
+      }
+      res.json({removed: true, logs: result.farm.harvestLogs});
     }
-    if (!result.removed) {
-      res.status(404).json({error: 'Harvest log entry not found'});
-      return;
-    }
-    res.json({removed: true, logs: result.farm.harvestLogs});
-  });
+  );
 
   // Alert Thresholds & History
-  app.put('/api/farms/:farmId/alerts/thresholds', async (req, res) => {
-    const check = validateAlertThresholds(req.body);
-    if (!check.valid) {
-      res.status(400).json({error: 'Validation failed', details: check.errors});
-      return;
+  app.put(
+    '/api/farms/:farmId/alerts/thresholds',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const check = validateAlertThresholds(req.body);
+      if (!check.valid) {
+        res.status(400).json({error: 'Validation failed', details: check.errors});
+        return;
+      }
+      const farm = await updateAlertThresholds(
+        req.params.farmId,
+        check.data,
+        req.authUser!.id
+      );
+      if (!farm) {
+        res.status(404).json({error: 'Farm profile not found'});
+        return;
+      }
+      res.json({farm});
     }
-    const farm = await updateAlertThresholds(req.params.farmId, check.data);
-    if (!farm) {
-      res.status(404).json({error: 'Farm profile not found'});
-      return;
-    }
-    res.json({farm});
-  });
+  );
 
-  app.post('/api/farms/:farmId/alerts/history', async (req, res) => {
-    const check = validateAlertHistoryEntry(req.body);
-    if (!check.valid) {
-      res.status(400).json({error: 'Validation failed', details: check.errors});
-      return;
+  app.post(
+    '/api/farms/:farmId/alerts/history',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const check = validateAlertHistoryEntry(req.body);
+      if (!check.valid) {
+        res.status(400).json({error: 'Validation failed', details: check.errors});
+        return;
+      }
+      const farm = await appendAlertHistory(
+        req.params.farmId,
+        check.data,
+        req.authUser!.id
+      );
+      if (!farm) {
+        res.status(404).json({error: 'Farm profile not found'});
+        return;
+      }
+      res.status(201).json({entry: check.data, alertHistory: farm.alertHistory});
     }
-    const farm = await appendAlertHistory(req.params.farmId, check.data);
-    if (!farm) {
-      res.status(404).json({error: 'Farm profile not found'});
-      return;
-    }
-    res.status(201).json({entry: check.data, alertHistory: farm.alertHistory});
-  });
+  );
 
   // Offline IndexedDB Sync Reconciliation
-  app.post('/api/farms/:farmId/sync', async (req, res) => {
-    const check = validateSyncMutations(req.body);
-    if (!check.valid) {
-      res.status(400).json({error: 'Validation failed', details: check.errors});
-      return;
+  app.post(
+    '/api/farms/:farmId/sync',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const check = validateSyncMutations(req.body);
+      if (!check.valid) {
+        res.status(400).json({error: 'Validation failed', details: check.errors});
+        return;
+      }
+      const farm = await applySyncMutations(
+        req.params.farmId,
+        check.data,
+        req.authUser!.id
+      );
+      if (!farm) {
+        res.status(404).json({error: 'Farm profile not found'});
+        return;
+      }
+      res.json({farm, syncedCount: check.data.length});
     }
-    const farm = await applySyncMutations(req.params.farmId, check.data);
-    if (!farm) {
-      res.status(404).json({error: 'Farm profile not found'});
-      return;
-    }
-    res.json({farm, syncedCount: check.data.length});
-  });
+  );
 
   // Server-Side Statistical Crop Prediction & Weather Hazard Evaluation
-  app.post('/api/predict', async (req, res) => {
+  app.post('/api/predict', requireAuth, async (req: AuthenticatedRequest, res) => {
     const check = validatePredictRequest(req.body);
     if (!check.valid) {
       res.status(400).json({error: 'Validation failed', details: check.errors});
@@ -1113,7 +1394,9 @@ async function startServer() {
     }
 
     const input = check.data;
-    const farmRecord = input.farmId ? await getFarmById(input.farmId) : null;
+    const farmRecord = input.farmId
+      ? await getFarmById(input.farmId, req.authUser!.id)
+      : null;
 
     let bundle = input.bundle;
     if (!bundle) {
@@ -1156,28 +1439,32 @@ async function startServer() {
   });
 
   // In-Memory Python xarray Geospatial Ingestion (Planetary Computer, NASA Earthdata, ISRIC SoilGrids)
-  app.post('/api/geospatial/ingest', async (req, res) => {
-    const check = validateGeospatialIngestRequest(req.body);
-    if (!check.valid) {
-      res.status(400).json({error: 'Validation failed', details: check.errors});
-      return;
-    }
+  app.post(
+    '/api/geospatial/ingest',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      const check = validateGeospatialIngestRequest(req.body);
+      if (!check.valid) {
+        res.status(400).json({error: 'Validation failed', details: check.errors});
+        return;
+      }
 
-    try {
-      const payload = await runPythonGeospatialIngestion(check.data);
-      res.json(payload);
-    } catch (err) {
-      res.status(502).json({
-        error:
-          err instanceof Error
-            ? err.message
-            : 'Failed to stream geospatial datasets into xarray',
-      });
+      try {
+        const payload = await runPythonGeospatialIngestion(check.data);
+        res.json(payload);
+      } catch (err) {
+        res.status(502).json({
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Failed to stream geospatial datasets into xarray',
+        });
+      }
     }
-  });
+  );
 
   // Server-Side Gemini AI Agronomic Synthesis from Extracted xarray Layer Statistics
-  app.post('/api/ai/analyze', async (req, res) => {
+  app.post('/api/ai/analyze', requireAuth, async (req: AuthenticatedRequest, res) => {
     const check = validateAiAnalyzeRequest(req.body);
     if (!check.valid) {
       res.status(400).json({error: 'Validation failed', details: check.errors});
@@ -1185,7 +1472,9 @@ async function startServer() {
     }
 
     const input = check.data;
-    const farmRecord = input.farmId ? await getFarmById(input.farmId) : null;
+    const farmRecord = input.farmId
+      ? await getFarmById(input.farmId, req.authUser!.id)
+      : null;
 
     let bundle = input.bundle;
     if (!bundle) {
