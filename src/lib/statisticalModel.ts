@@ -2,7 +2,7 @@ import {
   CROP_SPECS,
   DEFAULT_OWNED_EQUIPMENT,
   inferRegionalCropProfile,
-} from '../data/cropsAndLocations';
+} from '../data/cropsAndLocations.ts';
 import type {
   AlertThresholds,
   CropPrediction,
@@ -14,7 +14,7 @@ import type {
   WaterAvailability,
   WeatherAlert,
   YieldSensitivity,
-} from '../types/agronomy';
+} from '../types/agronomy.ts';
 
 function clamp(v: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, v));

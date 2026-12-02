@@ -56,6 +56,7 @@ import {
   saveFarmPack,
   saveFarmProfileCache,
 } from './lib/offlineDb';
+import {evaluateIrrigationPlan} from './lib/irrigationModel';
 import {evaluateWeatherAlerts, predictNextCrops} from './lib/statisticalModel';
 import type {
   AlertThresholds,
@@ -93,7 +94,8 @@ const DEFAULT_IRRIGATION_PLAN: IrrigationPlanSettings = {
   scenarioOverride: 'live',
   scarcityLevel: 'moderate',
   waterSource: 'well',
-  selectedMethod: 'rain_pipes',
+  selectedMethod: 'sprinkler',
+  isManualMethodOverride: false,
   completedContingencyIds: [],
 };
 
@@ -867,12 +869,44 @@ export default function App() {
       const nextIrr: IrrigationPlanSettings = {
         ...irrigationPlan,
         selectedMethod: method,
+        isManualMethodOverride: true,
+        updatedAt: new Date().toISOString(),
       };
       setIrrigationPlan(nextIrr);
       await persistSettingsPatch({irrigationPlan: nextIrr});
     },
     [irrigationPlan, persistSettingsPatch]
   );
+
+  const irrigationDecision = useMemo(() => {
+    if (!bundle) return null;
+    return evaluateIrrigationPlan({
+      bundle,
+      outlook: seasonalOutlook,
+      cropId: currentCropId,
+      harvestMonth,
+      areaAcres,
+      slopeClass,
+      scenarioMode: irrigationPlan.scenarioOverride,
+      scarcityLevel: irrigationPlan.scarcityLevel,
+      waterSource: irrigationPlan.waterSource,
+    });
+  }, [
+    bundle,
+    seasonalOutlook,
+    currentCropId,
+    harvestMonth,
+    areaAcres,
+    slopeClass,
+    irrigationPlan.scenarioOverride,
+    irrigationPlan.scarcityLevel,
+    irrigationPlan.waterSource,
+  ]);
+
+  const effectiveIrrigationMethod: IrrigationMethodId =
+    irrigationPlan.isManualMethodOverride || !irrigationDecision
+      ? irrigationPlan.selectedMethod
+      : irrigationDecision.topMethod.methodId;
 
   const activeFarmName = useMemo(() => {
     if (isPreviewingLocation) {
@@ -1373,6 +1407,8 @@ export default function App() {
             areaAcres={areaAcres}
             slopeClass={slopeClass}
             irrigationPlan={irrigationPlan}
+            decision={irrigationDecision}
+            effectiveMethod={effectiveIrrigationMethod}
             onUpdatePlan={handleUpdateIrrigationPlan}
           />
         )}
@@ -1388,7 +1424,7 @@ export default function App() {
             activeFarmName={activeFarmName}
             currentCropId={currentCropId}
             slopeClass={slopeClass}
-            irrigationMethod={irrigationPlan.selectedMethod}
+            irrigationMethod={effectiveIrrigationMethod}
             onChangeIrrigationMethod={handleChangeIrrigationMethodFromPest}
             pestPlan={pestPlan}
             onUpdatePestPlan={handleUpdatePestPlan}

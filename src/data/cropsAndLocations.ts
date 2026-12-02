@@ -1,5 +1,5 @@
-import type {CropSpec, EquipmentId, LocationOption} from '../types/agronomy';
-import {ECOCROP_RECORDS, ecoRecordToCropSpec} from './ecoCrop';
+import type {CropSpec, EquipmentId, LocationOption} from '../types/agronomy.ts';
+import {ECOCROP_RECORDS, ecoRecordToCropSpec} from './ecoCrop.ts';
 
 export const ALL_EQUIPMENT_IDS: EquipmentId[] = [
   'tractor_tillage',

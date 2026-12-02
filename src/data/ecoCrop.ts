@@ -1,11 +1,11 @@
-import ecoCropRaw from './EcoCrop_DB.json';
-import type {TranslationKey} from '../i18n/translations';
+import ecoCropRaw from './EcoCrop_DB.json' with {type: 'json'};
+import type {TranslationKey} from '../i18n/translations.ts';
 import type {
   CropFamily,
   CropSpec,
   EquipmentId,
   LaborAvailability,
-} from '../types/agronomy';
+} from '../types/agronomy.ts';
 
 export type EcoCropCategory =
   | 'Cereals'

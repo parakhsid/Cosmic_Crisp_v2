@@ -332,6 +332,11 @@ export function validateSettingsPatch(
       } else if (!VALID_IRRIG_METHODS.has(ip.selectedMethod as IrrigationMethodId)) {
         errors.push('irrigationPlan.selectedMethod must be rain_pipes, drip, sprinkler, furrow, or drainage');
       } else if (
+        ip.isManualMethodOverride !== undefined &&
+        typeof ip.isManualMethodOverride !== 'boolean'
+      ) {
+        errors.push('irrigationPlan.isManualMethodOverride must be a boolean');
+      } else if (
         ip.completedContingencyIds !== undefined &&
         (!Array.isArray(ip.completedContingencyIds) ||
           ip.completedContingencyIds.some((x) => typeof x !== 'string'))
@@ -343,6 +348,10 @@ export function validateSettingsPatch(
           scarcityLevel: ip.scarcityLevel as WaterScarcityLevel,
           waterSource: ip.waterSource as WaterSourceType,
           selectedMethod: ip.selectedMethod as IrrigationMethodId,
+          isManualMethodOverride:
+            typeof ip.isManualMethodOverride === 'boolean'
+              ? ip.isManualMethodOverride
+              : false,
           completedContingencyIds: Array.isArray(ip.completedContingencyIds)
             ? Array.from(
                 new Set(

@@ -1,4 +1,4 @@
-import {inferTraditionalRegionalCrops, makeLocationKey} from './cropsAndLocations';
+import {inferTraditionalRegionalCrops, makeLocationKey} from './cropsAndLocations.ts';
 import type {
   DailyForecastPoint,
   FarmInsightBundle,
@@ -7,7 +7,7 @@ import type {
   SlopeClass,
   SoilProfile,
   YearlyAnomalyPoint,
-} from '../types/agronomy';
+} from '../types/agronomy.ts';
 
 const MONTH_NAMES = [
   'Jan',

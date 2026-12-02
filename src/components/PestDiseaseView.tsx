@@ -63,7 +63,7 @@ const IRRIGATION_METHOD_LABELS: Record<IrrigationMethodId, string> = {
   drip: 'Drip / SDI',
   sprinkler: 'Sprinkler',
   furrow: 'Furrow',
-  drainage: 'Drainage',
+  drainage: 'Drainage + Harvest',
 };
 
 function phaseDisplayName(phase: EnsoPhase): string {

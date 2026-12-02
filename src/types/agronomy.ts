@@ -272,11 +272,19 @@ export type IrrigationMethodId =
   | 'furrow'
   | 'drainage';
 
+export type WaterAdversityRegime =
+  | 'severe_drought'
+  | 'moderate_deficit'
+  | 'balanced'
+  | 'excess_rain_flood'
+  | 'volatile_swing';
+
 export interface IrrigationPlanSettings {
   scenarioOverride: EnsoScenarioMode;
   scarcityLevel: WaterScarcityLevel;
   waterSource: WaterSourceType;
   selectedMethod: IrrigationMethodId;
+  isManualMethodOverride?: boolean;
   completedContingencyIds: string[];
   updatedAt?: string;
 }
@@ -499,7 +507,8 @@ export interface IrrigationMethodRecommendation {
 
 export interface ContingencyActionItem {
   id: string;
-  category: 'scarcity' | 'flood' | 'enso';
+  category: 'scarcity' | 'flood' | 'harvest' | 'balanced' | 'enso';
+  column: 'left' | 'right';
   priority: 'critical' | 'high' | 'moderate';
   title: string;
   detail: string;
@@ -513,9 +522,20 @@ export interface IrrigationDecisionResult {
   teleconnectionTempShiftC: number;
   soilAwcMmPerM: number;
   total6MoPrecipMm: number;
+  total6MoEffectiveRainMm: number;
   total6MoCropEtcMm: number;
   total6MoIrrigationNeedMm: number;
   total6MoDrainageSurplusMm: number;
+  harvestableRunoffMm: number;
+  waterCoverageRatio: number;
+  adversityIndex: number;
+  regime: WaterAdversityRegime;
+  regimeLabel: string;
+  regimeHeadline: string;
+  regimeGuidance: string;
+  standbyBackupMethodId: IrrigationMethodId;
+  playbookLeftTitle: string;
+  playbookRightTitle: string;
   floodAlertMonths: number;
   droughtAlertMonths: number;
   monthlyBalances: MonthlyIrrigationBalance[];
