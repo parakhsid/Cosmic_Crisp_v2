@@ -1,16 +1,27 @@
-import {Download, X} from 'lucide-react';
+import {Clock, Download, LogOut, X} from 'lucide-react';
 import {useState} from 'react';
 import {usePWAInstall} from '../hooks/usePWAInstall';
 import {t} from '../i18n/translations';
-import type {LanguageCode, NavTab} from '../types/agronomy';
+import type {AuthUser, LanguageCode, NavTab} from '../types/agronomy';
 
 interface TopBarProps {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
   lang: LanguageCode;
   alertCount: number;
-  onSaveOffline: () => void;
-  isCurrentSaved: boolean;
+  currentUser: AuthUser;
+  onSignOut: () => void;
+  signingOut: boolean;
+  secondsRemaining: number | null;
+  onExtendSession: () => void;
+  extendingSession: boolean;
+}
+
+function formatCountdown(totalSeconds: number): string {
+  const clamped = Math.max(0, Math.floor(totalSeconds));
+  const mins = Math.floor(clamped / 60);
+  const secs = clamped % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
 export function TopBar({
@@ -18,11 +29,18 @@ export function TopBar({
   onSelectTab,
   lang,
   alertCount,
-  onSaveOffline,
-  isCurrentSaved,
+  currentUser,
+  onSignOut,
+  signingOut,
+  secondsRemaining,
+  onExtendSession,
+  extendingSession,
 }: TopBarProps) {
   const {isInstallable, isInstalled, isIOS, install} = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
+
+  const showExpiryWarning =
+    secondsRemaining !== null && secondsRemaining > 0 && secondsRemaining <= 120;
 
   const navItems: Array<{id: NavTab; label: string}> = [
     {id: 'overview', label: t(lang, 'nav_overview')},
@@ -40,7 +58,7 @@ export function TopBar({
   return (
     <>
       <header className="sticky top-0 z-30 border-b border-[#E2E8F0] bg-white/95 backdrop-blur-sm">
-        <div className="mx-auto flex h-14 md:h-16 max-w-7xl items-center justify-between gap-8 px-4 sm:px-6 lg:px-8">
+        <div className="mx-auto flex h-14 md:h-16 max-w-7xl items-center justify-between gap-4 lg:gap-6 px-4 sm:px-6 lg:px-8">
           {/* Zone 1: Main Cosmic Crisp Logo & Wordmark */}
           <button
             type="button"
@@ -58,7 +76,7 @@ export function TopBar({
           {/* Zone 2: Single-line navigation links */}
           <nav
             aria-label="Primary"
-            className="hidden md:flex items-center gap-5 lg:gap-6 text-sm font-medium"
+            className="hidden md:flex items-center gap-4 lg:gap-6 text-sm font-medium"
           >
             {navItems.map((item) => {
               const isActive = activeTab === item.id;
@@ -82,44 +100,90 @@ export function TopBar({
             })}
           </nav>
 
-          {/* Zone 3: Single primary action */}
-          <div className="flex items-center shrink-0">
-            {!isInstalled && isInstallable ? (
+          {/* Zone 3: Signed-in Identity, Optional PWA Install, & Prominent Logout */}
+          <div className="flex items-center gap-3 shrink-0">
+            <span className="hidden xl:inline text-xs text-[#475569] whitespace-nowrap">
+              <strong className="font-semibold text-[#0F172A]">
+                {currentUser.displayName}
+              </strong>
+              <span aria-hidden="true"> · </span>
+              <span>{currentUser.role === 'admin' ? 'Admin' : 'Farmer'}</span>
+            </span>
+
+            {!isInstalled && isInstallable && (
               <button
                 type="button"
                 onClick={install}
-                className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[#15803D] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#166534] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#15803D]"
+                className="hidden sm:inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#15803D] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#166534] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#15803D]"
               >
-                <Download className="h-4 w-4" aria-hidden="true" />
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 {t(lang, 'btn_install_app')}
               </button>
-            ) : !isInstalled && isIOS ? (
+            )}
+
+            {!isInstalled && !isInstallable && isIOS && (
               <button
                 type="button"
                 onClick={() => setShowIOSGuide(true)}
-                className="inline-flex min-h-[40px] items-center gap-2 rounded-lg bg-[#15803D] px-4 py-2 text-sm font-semibold text-white transition-colors hover:bg-[#166534] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#15803D]"
+                className="hidden sm:inline-flex min-h-[38px] items-center gap-1.5 rounded-lg bg-[#15803D] px-3 py-1.5 text-xs font-semibold text-white transition-colors hover:bg-[#166534] whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#15803D]"
               >
-                <Download className="h-4 w-4" aria-hidden="true" />
+                <Download className="h-3.5 w-3.5" aria-hidden="true" />
                 {t(lang, 'btn_install_app')}
               </button>
-            ) : (
-              <button
-                type="button"
-                onClick={onSaveOffline}
-                className={`inline-flex min-h-[40px] items-center gap-2 rounded-lg px-4 py-2 text-sm font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#15803D] ${
-                  isCurrentSaved
-                    ? 'border border-[#15803D] bg-[#F0FDF4] text-[#15803D] hover:bg-[#DCFCE7]'
-                    : 'bg-[#15803D] text-white hover:bg-[#166534]'
-                }`}
-              >
-                <Download className="h-4 w-4" aria-hidden="true" />
-                {isCurrentSaved
-                  ? t(lang, 'btn_saved_offline')
-                  : t(lang, 'btn_save_offline')}
-              </button>
             )}
+
+            <button
+              type="button"
+              onClick={onSignOut}
+              disabled={signingOut}
+              className="inline-flex min-h-[40px] items-center gap-2 rounded-lg border border-[#CBD5E1] bg-white px-3.5 py-2 text-sm font-semibold text-[#0F172A] transition-colors hover:bg-[#F8FAFC] hover:border-[#94A3B8] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#15803D]"
+            >
+              <LogOut className="h-4 w-4 text-[#475569]" aria-hidden="true" />
+              <span>{signingOut ? 'Logging out...' : 'Logout'}</span>
+            </button>
           </div>
         </div>
+
+        {/* 2-Minute Session Inactivity Warning Strip */}
+        {showExpiryWarning && (
+          <div
+            role="alert"
+            aria-live="polite"
+            className="border-t border-[#FDE68A] bg-[#FFFBEB] text-[#92400E]"
+          >
+            <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3 px-4 py-2 sm:px-6 lg:px-8">
+              <div className="flex items-center gap-2 text-xs sm:text-sm font-medium">
+                <Clock className="h-4 w-4 shrink-0 text-[#B45309]" aria-hidden="true" />
+                <span>
+                  Session expiring in{' '}
+                  <strong className="font-mono-tabular font-bold text-[#78350F]">
+                    {formatCountdown(secondsRemaining)}
+                  </strong>{' '}
+                  due to inactivity.
+                </span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onExtendSession}
+                  disabled={extendingSession}
+                  className="inline-flex min-h-[34px] items-center rounded-lg bg-[#15803D] px-3 py-1 text-xs font-semibold text-white transition-colors hover:bg-[#166534] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  {extendingSession ? 'Extending...' : 'Stay Signed In'}
+                </button>
+                <button
+                  type="button"
+                  onClick={onSignOut}
+                  disabled={signingOut}
+                  className="inline-flex min-h-[34px] items-center rounded-lg border border-[#F59E0B] bg-white px-3 py-1 text-xs font-semibold text-[#92400E] transition-colors hover:bg-[#FEF3C7] disabled:opacity-60 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  Log Out Now
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
       </header>
 
       {showIOSGuide && (

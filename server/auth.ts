@@ -14,31 +14,30 @@ export interface StoredUserRecord {
   updatedAt: string;
 }
 
-export interface SessionTokenPayload {
-  sub: string;
-  role: UserRole;
-  ver: number;
-  iat: number;
-  exp: number;
+export interface StoredSessionRecord {
+  id: string;
+  userId: string;
+  tokenVersion: number;
+  expiresAt: Date;
+  lastActiveAt: Date;
+  revokedAt: Date | null;
+  createdAt: Date;
 }
 
 export interface AuthenticatedRequest extends Request {
   authUser?: AuthUser;
+  sessionId?: string;
+  sessionToken?: string;
+  sessionExpiresAt?: string;
+  authSource?: 'cookie' | 'bearer';
 }
 
 const SCRYPT_KEYLEN = 64;
 const SCRYPT_PARAMS: crypto.ScryptOptions = {N: 16384, r: 8, p: 1};
-const SESSION_TTL_SECONDS = 60 * 60 * 24; // 24 hours
 
-// Ephemeral per-boot fallback secret when SESSION_SECRET is not set
-const EPHEMERAL_SESSION_SECRET = crypto.randomBytes(32).toString('hex');
-
-function getSessionSecret(): string {
-  const configured = process.env.SESSION_SECRET?.trim();
-  return configured && configured.length >= 16
-    ? configured
-    : EPHEMERAL_SESSION_SECRET;
-}
+export const SESSION_TTL_SECONDS = 60 * 10; // 10-minute sliding idle timeout
+export const SESSION_SLIDE_THROTTLE_MS = 30 * 1000; // Slide DB expiry every 30s on activity
+export const SESSION_COOKIE_NAME = 'cosmic_crisp_session';
 
 export function isEnvAdminConfigured(): boolean {
   return Boolean(process.env.ADMIN_INITIAL_PASSWORD?.trim());
@@ -115,81 +114,109 @@ export function verifyPassword(
   });
 }
 
-function base64UrlEncode(input: string | Buffer): string {
-  return Buffer.from(input)
-    .toString('base64')
-    .replace(/\+/g, '-')
-    .replace(/\//g, '_')
-    .replace(/=+$/g, '');
+export function generateSessionToken(): string {
+  return crypto.randomBytes(32).toString('hex');
 }
 
-function base64UrlDecodeToString(encoded: string): string {
-  const normalized = encoded.replace(/-/g, '+').replace(/_/g, '/');
-  const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
-  return Buffer.from(normalized + pad, 'base64').toString('utf8');
+export function hashSessionToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken, 'utf8').digest('hex');
 }
 
-export function signSessionToken(user: StoredUserRecord): string {
-  const nowSec = Math.floor(Date.now() / 1000);
-  const header = base64UrlEncode(JSON.stringify({alg: 'HS256', typ: 'JWT'}));
-  const payload: SessionTokenPayload = {
-    sub: user.id,
-    role: user.role,
-    ver: user.tokenVersion,
-    iat: nowSec,
-    exp: nowSec + SESSION_TTL_SECONDS,
-  };
-  const payloadB64 = base64UrlEncode(JSON.stringify(payload));
-  const signingInput = `${header}.${payloadB64}`;
-  const sig = crypto
-    .createHmac('sha256', getSessionSecret())
-    .update(signingInput)
-    .digest();
-  return `${signingInput}.${base64UrlEncode(sig)}`;
+export function parseCookieHeader(
+  cookieHeader: string | undefined
+): Record<string, string> {
+  const result: Record<string, string> = {};
+  if (!cookieHeader) return result;
+  for (const part of cookieHeader.split(';')) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const rawVal = part.slice(eqIdx + 1).trim();
+    if (!key) continue;
+    try {
+      result[key] = decodeURIComponent(rawVal);
+    } catch {
+      result[key] = rawVal;
+    }
+  }
+  return result;
 }
 
-export function verifySessionToken(token: string): SessionTokenPayload | null {
-  const parts = token.split('.');
-  if (parts.length !== 3) return null;
-  const [headerB64, payloadB64, sigB64] = parts;
-  if (!headerB64 || !payloadB64 || !sigB64) return null;
+export function extractSessionToken(
+  req: Request
+): {token: string; source: 'bearer' | 'cookie'} | null {
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) {
+      return {token: bearer, source: 'bearer'};
+    }
+  }
 
-  const signingInput = `${headerB64}.${payloadB64}`;
-  const expectedSig = base64UrlEncode(
-    crypto
-      .createHmac('sha256', getSessionSecret())
-      .update(signingInput)
-      .digest()
+  const cookies = parseCookieHeader(req.headers.cookie);
+  const cookieToken = cookies[SESSION_COOKIE_NAME]?.trim();
+  if (cookieToken) {
+    return {token: cookieToken, source: 'cookie'};
+  }
+
+  return null;
+}
+
+export function setSessionCookie(
+  res: Response,
+  rawToken: string,
+  maxAgeSeconds = SESSION_TTL_SECONDS
+): void {
+  const maxAge = Math.max(0, Math.floor(maxAgeSeconds));
+  res.append(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(
+      rawToken
+    )}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=${maxAge}`
   );
+}
 
-  const expectedBuf = Buffer.from(expectedSig, 'utf8');
-  const providedBuf = Buffer.from(sigB64, 'utf8');
+export function clearSessionCookie(res: Response): void {
+  res.append(
+    'Set-Cookie',
+    `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT`
+  );
+}
+
+function isMutatingMethod(method: string): boolean {
+  const upper = method.toUpperCase();
+  return upper !== 'GET' && upper !== 'HEAD' && upper !== 'OPTIONS';
+}
+
+export function passesCsrfCheck(req: Request): boolean {
+  const expectedHostRaw =
+    (typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0]?.trim()
+      : undefined) || req.headers.host;
+
+  const originHeader = req.headers.origin;
+  if (typeof originHeader === 'string' && originHeader.trim()) {
+    try {
+      const originHost = new URL(originHeader).host.toLowerCase();
+      const targetHost = (expectedHostRaw || '').toLowerCase();
+      if (!targetHost || originHost !== targetHost) {
+        return false;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  const customHeader = req.headers['x-requested-with'];
   if (
-    expectedBuf.length !== providedBuf.length ||
-    !crypto.timingSafeEqual(expectedBuf, providedBuf)
+    typeof customHeader === 'string' &&
+    customHeader.trim() === 'CosmicCrisp'
   ) {
-    return null;
+    return true;
   }
 
-  try {
-    const parsed = JSON.parse(base64UrlDecodeToString(payloadB64)) as Partial<SessionTokenPayload>;
-    if (
-      typeof parsed.sub !== 'string' ||
-      (parsed.role !== 'admin' && parsed.role !== 'farmer') ||
-      typeof parsed.ver !== 'number' ||
-      typeof parsed.exp !== 'number' ||
-      typeof parsed.iat !== 'number'
-    ) {
-      return null;
-    }
-    const nowSec = Math.floor(Date.now() / 1000);
-    if (parsed.exp <= nowSec) {
-      return null;
-    }
-    return parsed as SessionTokenPayload;
-  } catch {
-    return null;
-  }
+  return false;
 }
 
 export function toPublicUser(
@@ -207,36 +234,75 @@ export function toPublicUser(
   };
 }
 
-export function createAuthMiddleware(
-  getUserById: (id: string) => Promise<StoredUserRecord | null>
-) {
+export interface AuthMiddlewareDeps {
+  getValidSessionWithUser: (rawToken: string) => Promise<{
+    session: StoredSessionRecord;
+    user: StoredUserRecord;
+  } | null>;
+  touchSessionExpiry: (sessionId: string) => Promise<Date | null>;
+}
+
+export function createAuthMiddleware(deps: AuthMiddlewareDeps) {
   const requireAuth = async (
     req: AuthenticatedRequest,
     res: Response,
     next: NextFunction
   ): Promise<void> => {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+    const extracted = extractSessionToken(req);
+    if (!extracted) {
       res.status(401).json({error: 'Authentication required'});
       return;
     }
-    const token = authHeader.slice(7).trim();
-    if (!token) {
-      res.status(401).json({error: 'Authentication required'});
-      return;
+
+    if (extracted.source === 'cookie' && isMutatingMethod(req.method)) {
+      if (!passesCsrfCheck(req)) {
+        res.status(403).json({
+          error: 'Request blocked by cross-site request protection.',
+        });
+        return;
+      }
     }
-    const payload = verifySessionToken(token);
-    if (!payload) {
-      res.status(401).json({error: 'Invalid or expired session token'});
-      return;
+
+    try {
+      const found = await deps.getValidSessionWithUser(extracted.token);
+      if (!found) {
+        if (extracted.source === 'cookie') {
+          clearSessionCookie(res);
+        }
+        res.status(401).json({
+          error: 'Session expired or revoked. Please sign in again.',
+        });
+        return;
+      }
+
+      const {session, user} = found;
+      let effectiveExpiresAt = session.expiresAt;
+      const elapsedSinceActive = Date.now() - session.lastActiveAt.getTime();
+
+      if (elapsedSinceActive >= SESSION_SLIDE_THROTTLE_MS) {
+        const renewed = await deps.touchSessionExpiry(session.id);
+        if (renewed) {
+          effectiveExpiresAt = renewed;
+          if (extracted.source === 'cookie') {
+            setSessionCookie(res, extracted.token, SESSION_TTL_SECONDS);
+          }
+        }
+      }
+
+      const expiresIso = effectiveExpiresAt.toISOString();
+      res.setHeader('X-Session-Expires-At', expiresIso);
+      req.authUser = toPublicUser(user);
+      req.sessionId = session.id;
+      req.sessionToken = extracted.token;
+      req.sessionExpiresAt = expiresIso;
+      req.authSource = extracted.source;
+      next();
+    } catch (err) {
+      console.error('[Auth Middleware Error]', err);
+      res.status(503).json({
+        error: 'Authentication service temporarily unavailable. Please try again.',
+      });
     }
-    const user = await getUserById(payload.sub);
-    if (!user || user.tokenVersion !== payload.ver) {
-      res.status(401).json({error: 'Session has been revoked. Please sign in again.'});
-      return;
-    }
-    req.authUser = toPublicUser(user);
-    next();
   };
 
   const requireAdmin = (

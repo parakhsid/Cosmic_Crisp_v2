@@ -1,7 +1,9 @@
 import type {
   AiAnalyzeApiResponse,
   AlertThresholds,
+  AuthKeepaliveResponse,
   AuthLoginResponse,
+  AuthSessionResponse,
   AuthStatusResponse,
   AuthUser,
   DispatchedAlertLog,
@@ -24,22 +26,30 @@ import type {
   YieldSensitivity,
 } from '../types/agronomy';
 
-// Session token is held strictly in JS memory (never stored in localStorage/sessionStorage)
+// Optional in-memory bearer token mirrors the HttpOnly session cookie (never stored in localStorage/sessionStorage)
 let inMemoryAuthToken: string | null = null;
 let onUnauthorizedCallback: (() => void) | null = null;
+let onSessionExtendedCallback: ((expiresAtIso: string) => void) | null = null;
 
 export function setAuthToken(token: string | null): void {
   inMemoryAuthToken = token;
 }
 
 export function getAuthHeaders(): Record<string, string> {
-  return inMemoryAuthToken
-    ? {Authorization: `Bearer ${inMemoryAuthToken}`}
-    : {};
+  return {
+    'X-Requested-With': 'CosmicCrisp',
+    ...(inMemoryAuthToken ? {Authorization: `Bearer ${inMemoryAuthToken}`} : {}),
+  };
 }
 
 export function setUnauthorizedHandler(cb: (() => void) | null): void {
   onUnauthorizedCallback = cb;
+}
+
+export function setSessionExtendedHandler(
+  cb: ((expiresAtIso: string) => void) | null
+): void {
+  onSessionExtendedCallback = cb;
 }
 
 async function apiJson<T>(
@@ -48,6 +58,7 @@ async function apiJson<T>(
   options?: {skipAuthTrigger?: boolean}
 ): Promise<T> {
   const res = await fetch(url, {
+    credentials: 'include',
     ...init,
     headers: {
       'Content-Type': 'application/json',
@@ -56,23 +67,42 @@ async function apiJson<T>(
     },
   });
 
-  const data = (await res.json()) as T & {error?: string; details?: string[]};
+  const extendedIso = res.headers.get('X-Session-Expires-At');
+  if (extendedIso && res.ok && onSessionExtendedCallback) {
+    onSessionExtendedCallback(extendedIso);
+  }
+
+  let data: (T & {error?: string; details?: string[]}) | null = null;
+  try {
+    data = (await res.json()) as T & {error?: string; details?: string[]};
+  } catch {
+    data = null;
+  }
+
   if (!res.ok) {
     if (res.status === 401 && !options?.skipAuthTrigger && onUnauthorizedCallback) {
       onUnauthorizedCallback();
     }
-    const detailMsg = data.details?.length ? `: ${data.details.join(', ')}` : '';
-    throw new Error(`${data.error || `HTTP ${res.status}`}${detailMsg}`);
+    const detailMsg = data?.details?.length ? `: ${data.details.join(', ')}` : '';
+    throw new Error(`${data?.error || `HTTP ${res.status}`}${detailMsg}`);
   }
-  return data;
+  return data as T;
 }
 
 // ============================================================================
-// Authentication & Admin User Management API
+// Authentication & Sliding Session API
 // ============================================================================
 
 export function fetchAuthStatusApi(): Promise<AuthStatusResponse> {
   return apiJson('/api/auth/status', undefined, {skipAuthTrigger: true});
+}
+
+export function fetchCurrentSessionApi(): Promise<AuthSessionResponse> {
+  return apiJson('/api/auth/me', undefined, {skipAuthTrigger: true});
+}
+
+export function keepaliveSessionApi(): Promise<AuthKeepaliveResponse> {
+  return apiJson('/api/auth/keepalive', {method: 'POST'});
 }
 
 export function setupAdminApi(input: {

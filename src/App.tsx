@@ -25,13 +25,16 @@ import {
   createFarmApi,
   deleteHarvestLogApi,
   fetchAuthStatusApi,
+  fetchCurrentSessionApi,
   fetchFarmsBootstrap,
   fetchSeasonalOutlookApi,
   getAuthHeaders,
+  keepaliveSessionApi,
   logoutApi,
   patchFarmSettingsApi,
   predictNextCropsApi,
   setAuthToken,
+  setSessionExtendedHandler,
   setUnauthorizedHandler,
   syncOfflineMutationsApi,
   updateAlertThresholdsApi,
@@ -110,7 +113,7 @@ export default function App() {
   const [simulateOffline, setSimulateOffline] = useState(false);
   const isOfflineActive = !isOnline || simulateOffline;
 
-  // Authentication state (token stays strictly in JS memory inside apiClient)
+  // Authentication & 10-minute sliding session state
   const [authUser, setAuthUser] = useState<AuthUser | null>(null);
   const [authChecking, setAuthChecking] = useState(true);
   const [authStatus, setAuthStatus] = useState<AuthStatusResponse>({
@@ -119,6 +122,13 @@ export default function App() {
   });
   const [sessionNotice, setSessionNotice] = useState<string | null>(null);
   const [showManageUsers, setShowManageUsers] = useState(false);
+  const [sessionExpiresAtMs, setSessionExpiresAtMs] = useState<number | null>(null);
+  const [secondsRemaining, setSecondsRemaining] = useState<number | null>(null);
+  const [signingOut, setSigningOut] = useState(false);
+  const [extendingSession, setExtendingSession] = useState(false);
+  const lastKeepaliveAtRef = useRef<number>(0);
+  const keepaliveInFlightRef = useRef<boolean>(false);
+  const expiringTriggeredRef = useRef<boolean>(false);
 
   const [farms, setFarms] = useState<FarmProfileSummary[]>([]);
   const [activeFarmId, setActiveFarmId] = useState<string>(DEFAULT_FARM_ID);
@@ -279,27 +289,93 @@ export default function App() {
     [normalizeSeededFarm, authUser?.id]
   );
 
-  // Check authentication status on initial mount (determines login vs. first-run Admin setup)
+  const applySessionExpiryIso = useCallback((expiresIso?: string | null) => {
+    const parsed = expiresIso ? Date.parse(expiresIso) : NaN;
+    const targetMs = Number.isFinite(parsed) ? parsed : Date.now() + 10 * 60 * 1000;
+    expiringTriggeredRef.current = false;
+    setSessionExpiresAtMs(targetMs);
+    setSecondsRemaining(Math.max(0, Math.ceil((targetMs - Date.now()) / 1000)));
+  }, []);
+
+  const restoreUserCachePreview = useCallback((userId: string) => {
+    try {
+      const savedFarmsRaw = localStorage.getItem(
+        `cosmic_crisp_farms_cache_${userId}`
+      );
+      if (savedFarmsRaw) {
+        const parsed = JSON.parse(savedFarmsRaw) as FarmProfileSummary[];
+        if (Array.isArray(parsed)) setFarms(parsed);
+      } else {
+        setFarms([]);
+      }
+      const savedActiveId = localStorage.getItem(
+        `cosmic_crisp_active_farm_id_${userId}`
+      );
+      setActiveFarmId(savedActiveId || '');
+    } catch {
+      setFarms([]);
+      setActiveFarmId('');
+    }
+  }, []);
+
+  // Check auth status + restore active HttpOnly cookie session on initial mount
   const refreshAuthStatus = useCallback(async () => {
     try {
       const status = await fetchAuthStatusApi();
       setAuthStatus(status);
     } catch {
       setAuthStatus({needsAdminSetup: false, envAdminConfigured: false});
-    } finally {
-      setAuthChecking(false);
     }
   }, []);
 
   useEffect(() => {
-    void refreshAuthStatus();
-  }, [refreshAuthStatus]);
+    let active = true;
+    void (async () => {
+      try {
+        const [statusResult, sessionResult] = await Promise.allSettled([
+          fetchAuthStatusApi(),
+          fetchCurrentSessionApi(),
+        ]);
+
+        if (!active) return;
+
+        if (statusResult.status === 'fulfilled') {
+          setAuthStatus(statusResult.value);
+        } else {
+          setAuthStatus({needsAdminSetup: false, envAdminConfigured: false});
+        }
+
+        if (sessionResult.status === 'fulfilled' && sessionResult.value?.user) {
+          const {user, sessionExpiresAt} = sessionResult.value;
+          hydratedRef.current = false;
+          setSessionNotice(null);
+          restoreUserCachePreview(user.id);
+          applySessionExpiryIso(sessionExpiresAt);
+          lastKeepaliveAtRef.current = Date.now();
+          setAuthUser(user);
+        }
+      } finally {
+        if (active) {
+          setAuthChecking(false);
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [applySessionExpiryIso, restoreUserCachePreview]);
 
   const resetWorkspaceOnSignOut = useCallback(
     (notice?: string | null) => {
       setAuthToken(null);
       hydratedRef.current = false;
+      expiringTriggeredRef.current = false;
       setAuthUser(null);
+      setSessionExpiresAtMs(null);
+      setSecondsRemaining(null);
+      setSigningOut(false);
+      setExtendingSession(false);
       setShowManageUsers(false);
       setFarms([]);
       setActiveFarmId(DEFAULT_FARM_ID);
@@ -322,43 +398,119 @@ export default function App() {
         'Your session expired or was revoked. Please sign in again.'
       );
     });
-    return () => setUnauthorizedHandler(null);
-  }, [resetWorkspaceOnSignOut]);
+    setSessionExtendedHandler((expiresIso) => {
+      applySessionExpiryIso(expiresIso);
+      lastKeepaliveAtRef.current = Date.now();
+    });
+    return () => {
+      setUnauthorizedHandler(null);
+      setSessionExtendedHandler(null);
+    };
+  }, [resetWorkspaceOnSignOut, applySessionExpiryIso]);
 
-  const handleAuthenticated = useCallback((auth: AuthLoginResponse) => {
-    setAuthToken(auth.token);
-    hydratedRef.current = false;
-    setSessionNotice(null);
-    setAuthStatus((prev) => ({...prev, needsAdminSetup: false}));
-    try {
-      const savedFarmsRaw = localStorage.getItem(
-        `cosmic_crisp_farms_cache_${auth.user.id}`
-      );
-      if (savedFarmsRaw) {
-        const parsed = JSON.parse(savedFarmsRaw) as FarmProfileSummary[];
-        if (Array.isArray(parsed)) setFarms(parsed);
-      } else {
-        setFarms([]);
-      }
-      const savedActiveId = localStorage.getItem(
-        `cosmic_crisp_active_farm_id_${auth.user.id}`
-      );
-      setActiveFarmId(savedActiveId || '');
-    } catch {
-      setFarms([]);
-      setActiveFarmId('');
-    }
-    setAuthUser(auth.user);
-  }, []);
+  const handleAuthenticated = useCallback(
+    (auth: AuthLoginResponse) => {
+      setAuthToken(auth.token);
+      hydratedRef.current = false;
+      setSessionNotice(null);
+      setAuthStatus((prev) => ({...prev, needsAdminSetup: false}));
+      restoreUserCachePreview(auth.user.id);
+      applySessionExpiryIso(auth.sessionExpiresAt);
+      lastKeepaliveAtRef.current = Date.now();
+      setAuthUser(auth.user);
+    },
+    [applySessionExpiryIso, restoreUserCachePreview]
+  );
 
   const handleSignOut = useCallback(async () => {
+    if (signingOut) return;
+    setSigningOut(true);
     try {
       await logoutApi();
     } catch {
       // Proceed with local session teardown even if offline
     }
-    resetWorkspaceOnSignOut(null);
-  }, [resetWorkspaceOnSignOut]);
+    resetWorkspaceOnSignOut('You have been logged out.');
+  }, [signingOut, resetWorkspaceOnSignOut]);
+
+  const handleExtendSession = useCallback(async () => {
+    if (!authUser || extendingSession || isOfflineActive) return;
+    setExtendingSession(true);
+    keepaliveInFlightRef.current = true;
+    try {
+      const res = await keepaliveSessionApi();
+      applySessionExpiryIso(res.sessionExpiresAt);
+      lastKeepaliveAtRef.current = Date.now();
+    } catch {
+      // 401 handler will reset workspace automatically if session already expired
+    } finally {
+      keepaliveInFlightRef.current = false;
+      setExtendingSession(false);
+    }
+  }, [authUser, extendingSession, isOfflineActive, applySessionExpiryIso]);
+
+  // Sliding idle session keepalive while user is actively interacting (before the 2-min warning window)
+  useEffect(() => {
+    if (!authUser || isOfflineActive) return;
+
+    const triggerActivityKeepalive = () => {
+      if (keepaliveInFlightRef.current) return;
+      const now = Date.now();
+      if (now - lastKeepaliveAtRef.current < 60_000) return;
+      if (sessionExpiresAtMs !== null && sessionExpiresAtMs - now <= 120_000) {
+        return;
+      }
+      keepaliveInFlightRef.current = true;
+      void keepaliveSessionApi()
+        .then((res) => {
+          applySessionExpiryIso(res.sessionExpiresAt);
+          lastKeepaliveAtRef.current = Date.now();
+        })
+        .catch(() => {
+          // Handled by 401 listener if session is no longer valid
+        })
+        .finally(() => {
+          keepaliveInFlightRef.current = false;
+        });
+    };
+
+    const opts: AddEventListenerOptions = {passive: true};
+    window.addEventListener('pointerdown', triggerActivityKeepalive, opts);
+    window.addEventListener('keydown', triggerActivityKeepalive, opts);
+    window.addEventListener('scroll', triggerActivityKeepalive, opts);
+    window.addEventListener('touchstart', triggerActivityKeepalive, opts);
+
+    return () => {
+      window.removeEventListener('pointerdown', triggerActivityKeepalive, opts);
+      window.removeEventListener('keydown', triggerActivityKeepalive, opts);
+      window.removeEventListener('scroll', triggerActivityKeepalive, opts);
+      window.removeEventListener('touchstart', triggerActivityKeepalive, opts);
+    };
+  }, [authUser, isOfflineActive, sessionExpiresAtMs, applySessionExpiryIso]);
+
+  // 1-second session countdown & automatic logout after 10 minutes of inactivity
+  useEffect(() => {
+    if (!authUser || sessionExpiresAtMs === null) {
+      setSecondsRemaining(null);
+      return;
+    }
+
+    const tick = () => {
+      const rem = Math.max(0, Math.ceil((sessionExpiresAtMs - Date.now()) / 1000));
+      setSecondsRemaining(rem);
+      if (rem <= 0 && !expiringTriggeredRef.current) {
+        expiringTriggeredRef.current = true;
+        void logoutApi().catch(() => undefined);
+        resetWorkspaceOnSignOut(
+          'Your session expired after 10 minutes of inactivity. Please sign in again.'
+        );
+      }
+    };
+
+    tick();
+    const interval = window.setInterval(tick, 1000);
+    return () => window.clearInterval(interval);
+  }, [authUser, sessionExpiresAtMs, resetWorkspaceOnSignOut]);
 
   // Refresh pending sync queue badge count
   const refreshSyncQueueCount = useCallback(async () => {
@@ -779,6 +931,7 @@ export default function App() {
           country: loc.country,
         });
         const res = await fetch(`/api/farm-insights?${params.toString()}`, {
+          credentials: 'include',
           headers: getAuthHeaders(),
         });
         if (!res.ok) throw new Error('Upstream error');
@@ -1302,8 +1455,12 @@ export default function App() {
         onSelectTab={setActiveTab}
         lang={lang}
         alertCount={alerts.length}
-        onSaveOffline={handleSaveOffline}
-        isCurrentSaved={isCurrentSaved}
+        currentUser={authUser}
+        onSignOut={() => void handleSignOut()}
+        signingOut={signingOut}
+        secondsRemaining={secondsRemaining}
+        onExtendSession={() => void handleExtendSession()}
+        extendingSession={extendingSession}
       />
 
       <WorkspaceToolbar
@@ -1328,7 +1485,6 @@ export default function App() {
         pendingSyncCount={pendingSyncCount}
         currentUser={authUser}
         onOpenManageUsers={() => setShowManageUsers(true)}
-        onSignOut={() => void handleSignOut()}
       />
 
       {showManageUsers && authUser.role === 'admin' && (

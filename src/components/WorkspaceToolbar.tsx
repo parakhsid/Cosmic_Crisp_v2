@@ -2,7 +2,6 @@ import {
   BookmarkCheck,
   BookmarkPlus,
   Globe,
-  LogOut,
   MapPin,
   Plus,
   Search,
@@ -45,7 +44,6 @@ interface WorkspaceToolbarProps {
   pendingSyncCount: number;
   currentUser: AuthUser;
   onOpenManageUsers: () => void;
-  onSignOut: () => void;
 }
 
 const LANGS: LanguageCode[] = ['en', 'es', 'hi', 'fr', 'pt'];
@@ -72,7 +70,6 @@ export function WorkspaceToolbar({
   pendingSyncCount: _pendingSyncCount,
   currentUser,
   onOpenManageUsers,
-  onSignOut,
 }: WorkspaceToolbarProps) {
   const [creatingFarm, setCreatingFarm] = useState(false);
   const [newFarmName, setNewFarmName] = useState('');
@@ -107,6 +104,7 @@ export function WorkspaceToolbar({
       }
       try {
         const res = await fetch(`/api/geocode?q=${encodeURIComponent(q)}`, {
+          credentials: 'include',
           headers: getAuthHeaders(),
         });
         if (res.ok) {
@@ -241,7 +239,7 @@ export function WorkspaceToolbar({
           <button
             type="button"
             onClick={onSaveOffline}
-            className="hidden sm:inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] whitespace-nowrap shrink-0 cursor-pointer"
+            className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] whitespace-nowrap shrink-0 cursor-pointer"
           >
             {isCurrentSaved ? (
               <BookmarkCheck
@@ -325,19 +323,8 @@ export function WorkspaceToolbar({
             })}
           </div>
 
-          {/* Account Controls: Unboxed User Identity + Admin-Only Manage Users + Sign Out */}
-          <div className="flex items-center gap-2 border-l border-[#E2E8F0] pl-3">
-            <span className="hidden lg:inline text-xs text-[#475569] whitespace-nowrap">
-              <strong className="font-semibold text-[#0F172A]">
-                {currentUser.displayName}
-              </strong>
-              <span aria-hidden="true"> · </span>
-              <span className="capitalize">
-                {currentUser.role === 'admin' ? 'Admin' : 'Farmer'}
-              </span>
-            </span>
-
-            {currentUser.role === 'admin' && (
+          {currentUser.role === 'admin' && (
+            <div className="flex items-center border-l border-[#E2E8F0] pl-3">
               <button
                 type="button"
                 disabled={isOfflineActive}
@@ -347,17 +334,8 @@ export function WorkspaceToolbar({
                 <Users className="h-3.5 w-3.5 text-[#15803D]" aria-hidden="true" />
                 <span>Manage Users</span>
               </button>
-            )}
-
-            <button
-              type="button"
-              onClick={onSignOut}
-              className="inline-flex min-h-[34px] items-center gap-1.5 rounded-lg border border-[#E2E8F0] bg-[#F8FAFC] px-2.5 py-1 text-xs font-medium text-[#475569] hover:bg-[#F1F5F9] hover:text-[#0F172A] whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <LogOut className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Sign Out</span>
-            </button>
-          </div>
+            </div>
+          )}
         </div>
       </div>
 

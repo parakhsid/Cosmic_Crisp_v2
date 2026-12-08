@@ -629,6 +629,20 @@ export interface AuthStatusResponse {
 export interface AuthLoginResponse {
   token: string;
   user: AuthUser;
+  sessionExpiresAt: string;
+  sessionTtlSeconds: number;
+}
+
+export interface AuthSessionResponse {
+  user: AuthUser;
+  sessionExpiresAt: string;
+  sessionTtlSeconds: number;
+}
+
+export interface AuthKeepaliveResponse {
+  ok: boolean;
+  sessionExpiresAt: string;
+  sessionTtlSeconds: number;
 }
 
 

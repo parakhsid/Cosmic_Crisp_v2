@@ -228,6 +228,7 @@ export function OverviewDashboard({
       setSearching(true);
       try {
         const res = await fetch(`/api/geocode?q=${encodeURIComponent(q)}`, {
+          credentials: 'include',
           headers: getAuthHeaders(),
         });
         if (res.ok) {

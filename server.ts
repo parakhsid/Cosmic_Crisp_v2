@@ -4,10 +4,14 @@ import http from 'node:http';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {
+  clearSessionCookie,
   createAuthMiddleware,
+  extractSessionToken,
   getEnvAdminUsername,
   isEnvAdminConfigured,
-  signSessionToken,
+  passesCsrfCheck,
+  SESSION_TTL_SECONDS,
+  setSessionCookie,
   toPublicUser,
   verifyEnvAdminPassword,
   verifyPassword,
@@ -17,23 +21,25 @@ import {
   addHarvestLog,
   appendAlertHistory,
   applySyncMutations,
-  bumpUserTokenVersion,
   checkDbHealth,
   createFarmProfile,
+  createSession,
   createUser,
   DEFAULT_THRESHOLDS,
   deleteUser,
   ensureEnvAdminUser,
   getFarmById,
-  getUserById,
   getUserByUsername,
+  getValidSessionWithUser,
   hasAnyAdmin,
   listFarmSummaries,
   listUsersWithFarmCounts,
   patchFarmSettings,
   removeHarvestLog,
   resetUserPassword,
+  revokeSessionByToken,
   setupInitialAdmin,
+  touchSessionExpiry,
   updateAlertThresholds,
   updateUserRole,
 } from './server/db.ts';
@@ -90,7 +96,16 @@ dotenv.config();
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-const PORT = Number(process.env.PORT || 3000);
+function parseCliArg(flag: string): string | undefined {
+  const idx = process.argv.indexOf(flag);
+  if (idx >= 0 && idx + 1 < process.argv.length) {
+    return process.argv[idx + 1];
+  }
+  return undefined;
+}
+
+const PORT = Number(parseCliArg('--port') || process.env.PORT || 3000);
+const HOST = parseCliArg('--host') || '0.0.0.0';
 const MONTH_LABELS = [
   'Jan',
   'Feb',
@@ -740,6 +755,7 @@ async function resolveFarmInsightsBundle(locInput: {
 
 async function startServer() {
   const app = express();
+  app.set('trust proxy', 1);
   app.use(express.json({limit: '1mb'}));
 
   // Catch malformed JSON payloads cleanly
@@ -758,37 +774,46 @@ async function startServer() {
     }
   );
 
-  // Health & DB check
+  // Fast liveness & optional DB check (bounded timeout so Cloud SQL cold-start never stalls readiness probes)
   app.get('/api/health', async (_req, res) => {
     try {
-      const db = await checkDbHealth();
-      res.json({status: 'ok', db});
-    } catch (err) {
-      res.status(500).json({
+      const dbHealth = await Promise.race([
+        checkDbHealth(),
+        new Promise<{ok: boolean; status: string}>((resolve) =>
+          setTimeout(() => resolve({ok: true, status: 'warming'}), 1500)
+        ),
+      ]);
+      res.json({status: 'ok', db: dbHealth});
+    } catch {
+      res.status(503).json({
         status: 'error',
-        error: err instanceof Error ? err.message : 'Database check failed',
+        error: 'Database temporarily unavailable',
       });
     }
   });
 
-  // Ensure env-configured admin user exists on startup if ADMIN_INITIAL_PASSWORD is set
-  if (isEnvAdminConfigured()) {
-    await ensureEnvAdminUser();
-  }
-
-  const {requireAuth, requireAdmin} = createAuthMiddleware(getUserById);
+  const {requireAuth, requireAdmin} = createAuthMiddleware({
+    getValidSessionWithUser,
+    touchSessionExpiry,
+  });
 
   // ============================================================================
-  // Authentication & Session Endpoints (No Self-Service Sign-Up)
+  // Authentication & Sliding Session Endpoints (No Self-Service Sign-Up)
   // ============================================================================
 
   app.get('/api/auth/status', async (_req, res) => {
-    const envAdminConfigured = isEnvAdminConfigured();
-    const adminExists = await hasAnyAdmin();
-    res.json({
-      needsAdminSetup: !envAdminConfigured && !adminExists,
-      envAdminConfigured,
-    });
+    try {
+      const envAdminConfigured = isEnvAdminConfigured();
+      const adminExists = envAdminConfigured ? true : await hasAnyAdmin();
+      res.json({
+        needsAdminSetup: !envAdminConfigured && !adminExists,
+        envAdminConfigured,
+      });
+    } catch {
+      res.status(503).json({
+        error: 'Unable to verify authentication status. Please try again.',
+      });
+    }
   });
 
   app.post('/api/auth/setup-admin', async (req, res) => {
@@ -797,16 +822,26 @@ async function startServer() {
       res.status(400).json({error: 'Validation failed', details: check.errors});
       return;
     }
-    const result = await setupInitialAdmin(check.data);
-    if (!result.ok) {
-      res.status(result.status).json({error: result.error});
-      return;
+    try {
+      const result = await setupInitialAdmin(check.data);
+      if (!result.ok) {
+        res.status(result.status).json({error: result.error});
+        return;
+      }
+      const session = await createSession(result.user);
+      setSessionCookie(res, session.token, session.ttlSeconds);
+      res.setHeader('X-Session-Expires-At', session.expiresAt);
+      res.status(201).json({
+        token: session.token,
+        user: toPublicUser(result.user),
+        sessionExpiresAt: session.expiresAt,
+        sessionTtlSeconds: session.ttlSeconds,
+      });
+    } catch {
+      res.status(500).json({
+        error: 'Unable to initialize administrator account. Please try again.',
+      });
     }
-    const token = signSessionToken(result.user);
-    res.status(201).json({
-      token,
-      user: toPublicUser(result.user),
-    });
   });
 
   app.post('/api/auth/login', async (req, res) => {
@@ -818,53 +853,121 @@ async function startServer() {
 
     const {username, password} = check.data;
 
-    // Configured ADMIN_INITIAL_PASSWORD always overrides any fallback DB credential
-    if (
-      isEnvAdminConfigured() &&
-      username.toLowerCase() === getEnvAdminUsername().toLowerCase()
-    ) {
-      if (!verifyEnvAdminPassword(password)) {
+    try {
+      // Configured ADMIN_INITIAL_PASSWORD always overrides any fallback DB credential
+      if (
+        isEnvAdminConfigured() &&
+        username.toLowerCase() === getEnvAdminUsername().toLowerCase()
+      ) {
+        if (!verifyEnvAdminPassword(password)) {
+          res.status(401).json({error: 'Invalid username or password'});
+          return;
+        }
+        const envAdmin = await ensureEnvAdminUser();
+        if (!envAdmin) {
+          res.status(500).json({error: 'Unable to initialize administrator account'});
+          return;
+        }
+        const session = await createSession(envAdmin);
+        setSessionCookie(res, session.token, session.ttlSeconds);
+        res.setHeader('X-Session-Expires-At', session.expiresAt);
+        res.json({
+          token: session.token,
+          user: toPublicUser(envAdmin),
+          sessionExpiresAt: session.expiresAt,
+          sessionTtlSeconds: session.ttlSeconds,
+        });
+        return;
+      }
+
+      const user = await getUserByUsername(username);
+      if (!user) {
         res.status(401).json({error: 'Invalid username or password'});
         return;
       }
-      const envAdmin = await ensureEnvAdminUser();
-      if (!envAdmin) {
-        res.status(500).json({error: 'Unable to initialize administrator account'});
+
+      const valid = await verifyPassword(
+        password,
+        user.passwordSalt,
+        user.passwordHash
+      );
+      if (!valid) {
+        res.status(401).json({error: 'Invalid username or password'});
         return;
       }
-      const token = signSessionToken(envAdmin);
-      res.json({token, user: toPublicUser(envAdmin)});
-      return;
-    }
 
-    const user = await getUserByUsername(username);
-    if (!user) {
-      res.status(401).json({error: 'Invalid username or password'});
-      return;
+      const session = await createSession(user);
+      setSessionCookie(res, session.token, session.ttlSeconds);
+      res.setHeader('X-Session-Expires-At', session.expiresAt);
+      res.json({
+        token: session.token,
+        user: toPublicUser(user),
+        sessionExpiresAt: session.expiresAt,
+        sessionTtlSeconds: session.ttlSeconds,
+      });
+    } catch {
+      res.status(500).json({
+        error: 'Sign-in service temporarily unavailable. Please try again.',
+      });
     }
-
-    const valid = await verifyPassword(
-      password,
-      user.passwordSalt,
-      user.passwordHash
-    );
-    if (!valid) {
-      res.status(401).json({error: 'Invalid username or password'});
-      return;
-    }
-
-    const token = signSessionToken(user);
-    res.json({token, user: toPublicUser(user)});
   });
 
   app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
-    res.json({user: req.authUser});
+    res.json({
+      user: req.authUser,
+      sessionExpiresAt: req.sessionExpiresAt,
+      sessionTtlSeconds: SESSION_TTL_SECONDS,
+    });
   });
 
-  app.post('/api/auth/logout', requireAuth, async (req: AuthenticatedRequest, res) => {
-    if (req.authUser) {
-      await bumpUserTokenVersion(req.authUser.id);
+  app.post(
+    '/api/auth/keepalive',
+    requireAuth,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        if (!req.sessionId || !req.sessionToken) {
+          res.status(401).json({error: 'Session expired. Please sign in again.'});
+          return;
+        }
+        const renewed = await touchSessionExpiry(req.sessionId);
+        if (!renewed) {
+          clearSessionCookie(res);
+          res.status(401).json({error: 'Session expired. Please sign in again.'});
+          return;
+        }
+        const expiresIso = renewed.toISOString();
+        setSessionCookie(res, req.sessionToken, SESSION_TTL_SECONDS);
+        res.setHeader('X-Session-Expires-At', expiresIso);
+        res.json({
+          ok: true,
+          sessionExpiresAt: expiresIso,
+          sessionTtlSeconds: SESSION_TTL_SECONDS,
+        });
+      } catch {
+        res.status(500).json({
+          error: 'Unable to extend session right now. Please try again.',
+        });
+      }
     }
+  );
+
+  app.post('/api/auth/logout', async (req: AuthenticatedRequest, res) => {
+    const extracted = extractSessionToken(req);
+    if (extracted?.source === 'cookie' && !passesCsrfCheck(req)) {
+      res.status(403).json({
+        error: 'Request blocked by cross-site request protection.',
+      });
+      return;
+    }
+
+    if (extracted?.token) {
+      try {
+        await revokeSessionByToken(extracted.token);
+      } catch {
+        // Always clear client cookie even if DB cleanup fails transiently
+      }
+    }
+    clearSessionCookie(res);
     res.json({ok: true});
   });
 
@@ -877,8 +980,12 @@ async function startServer() {
     requireAuth,
     requireAdmin,
     async (_req: AuthenticatedRequest, res) => {
-      const users = await listUsersWithFarmCounts();
-      res.json({users});
+      try {
+        const usersList = await listUsersWithFarmCounts();
+        res.json({users: usersList});
+      } catch {
+        res.status(500).json({error: 'Unable to load users right now.'});
+      }
     }
   );
 
@@ -892,16 +999,20 @@ async function startServer() {
         res.status(400).json({error: 'Validation failed', details: check.errors});
         return;
       }
-      const result = await createUser(check.data);
-      if (!result.ok) {
-        res.status(result.status).json({error: result.error});
-        return;
+      try {
+        const result = await createUser(check.data);
+        if (!result.ok) {
+          res.status(result.status).json({error: result.error});
+          return;
+        }
+        const usersList = await listUsersWithFarmCounts();
+        res.status(201).json({
+          user: toPublicUser(result.user, 1),
+          users: usersList,
+        });
+      } catch {
+        res.status(500).json({error: 'Unable to create user account right now.'});
       }
-      const users = await listUsersWithFarmCounts();
-      res.status(201).json({
-        user: toPublicUser(result.user, 1),
-        users,
-      });
     }
   );
 
@@ -915,16 +1026,20 @@ async function startServer() {
         res.status(400).json({error: 'Validation failed', details: check.errors});
         return;
       }
-      const result = await updateUserRole(req.params.userId, check.data.role);
-      if (!result.ok) {
-        res.status(result.status).json({error: result.error});
-        return;
+      try {
+        const result = await updateUserRole(req.params.userId, check.data.role);
+        if (!result.ok) {
+          res.status(result.status).json({error: result.error});
+          return;
+        }
+        const usersList = await listUsersWithFarmCounts();
+        res.json({
+          user: toPublicUser(result.user),
+          users: usersList,
+        });
+      } catch {
+        res.status(500).json({error: 'Unable to update user role right now.'});
       }
-      const users = await listUsersWithFarmCounts();
-      res.json({
-        user: toPublicUser(result.user),
-        users,
-      });
     }
   );
 
@@ -938,18 +1053,22 @@ async function startServer() {
         res.status(400).json({error: 'Validation failed', details: check.errors});
         return;
       }
-      const result = await resetUserPassword(
-        req.params.userId,
-        check.data.newPassword
-      );
-      if (!result.ok) {
-        res.status(result.status).json({error: result.error});
-        return;
+      try {
+        const result = await resetUserPassword(
+          req.params.userId,
+          check.data.newPassword
+        );
+        if (!result.ok) {
+          res.status(result.status).json({error: result.error});
+          return;
+        }
+        res.json({
+          ok: true,
+          user: toPublicUser(result.user),
+        });
+      } catch {
+        res.status(500).json({error: 'Unable to reset user password right now.'});
       }
-      res.json({
-        ok: true,
-        user: toPublicUser(result.user),
-      });
     }
   );
 
@@ -958,13 +1077,17 @@ async function startServer() {
     requireAuth,
     requireAdmin,
     async (req: AuthenticatedRequest, res) => {
-      const result = await deleteUser(req.params.userId, req.authUser!.id);
-      if (!result.ok) {
-        res.status(result.status).json({error: result.error});
-        return;
+      try {
+        const result = await deleteUser(req.params.userId, req.authUser!.id);
+        if (!result.ok) {
+          res.status(result.status).json({error: result.error});
+          return;
+        }
+        const usersList = await listUsersWithFarmCounts();
+        res.json({removed: true, users: usersList});
+      } catch {
+        res.status(500).json({error: 'Unable to delete user account right now.'});
       }
-      const users = await listUsersWithFarmCounts();
-      res.json({removed: true, users});
     }
   );
 
@@ -1547,6 +1670,23 @@ async function startServer() {
     }
   });
 
+  // Final sanitized API error handler (never leaks SQL or stack traces)
+  app.use(
+    '/api',
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      console.error('[API Unhandled Error]', err);
+      if (res.headersSent) return;
+      res.status(500).json({
+        error: 'An unexpected server error occurred. Please try again.',
+      });
+    }
+  );
+
   const httpServer = http.createServer(app);
 
   if (process.env.NODE_ENV !== 'production') {
@@ -1579,16 +1719,28 @@ self.addEventListener('activate', (event) => {
       })
     );
 
+    const disableHmr = process.env.DISABLE_HMR === 'true';
     const {createServer: createViteServer} = await import('vite');
-    const vite = await createViteServer({
+    const vitePromise = createViteServer({
       server: {
         middlewareMode: true,
-        hmr: {server: httpServer},
+        hmr: disableHmr ? false : undefined,
         watch: null,
       },
       appType: 'spa',
+    }).catch((err) => {
+      console.error('[Vite Dev Server Init Error]', err);
+      return null;
     });
-    app.use(vite.middlewares);
+
+    app.use(async (req, res, next) => {
+      const vite = await vitePromise;
+      if (!vite) {
+        res.status(503).send('Dev server failed to initialize Vite.');
+        return;
+      }
+      vite.middlewares(req, res, next);
+    });
   } else {
     const distDir = path.resolve(__dirname, 'dist');
     app.use(express.static(distDir));
@@ -1597,9 +1749,12 @@ self.addEventListener('activate', (event) => {
     });
   }
 
-  httpServer.listen(PORT, '0.0.0.0', () => {
+  httpServer.listen(PORT, HOST, () => {
     console.log(`Cosmic Crisp server listening on http://localhost:${PORT}`);
   });
 }
 
-startServer();
+startServer().catch((err) => {
+  console.error('[Server Startup Error]', err);
+  process.exit(1);
+});
